@@ -1,0 +1,88 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  /* 默认配色「清新白」（浅色）：白底 + 深色文字，符合 WCAG 对比度
+     语义色 ink/surface/line 在浅色主题下为深色系，组件统一使用
+     text-ink / bg-surface / border-line 保证主题一致性 */
+  --accent-rgb: 234 88 12;   /* orange-600，白底上保证对比度 */
+  --bg-base: 250 250 253;
+  --ink-rgb: 23 23 30;
+  --surface-rgb: 0 0 0;
+  --line-rgb: 0 0 0;
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans",
+    Helvetica, Arial, sans-serif;
+  line-height: 1.5;
+  font-weight: 400;
+  color: rgb(var(--ink-rgb));
+  background-color: rgb(var(--bg-base));
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* 活力橙（深色）：原默认主题，浅色体系反转语义色保证对比度 */
+[data-theme="orange"] {
+  --accent-rgb: 249 115 22; /* orange-500 */
+  --bg-base: 10 10 26;      /* #0a0a1a */
+  --ink-rgb: 255 255 255;
+  --surface-rgb: 255 255 255;
+  --line-rgb: 255 255 255;
+}
+
+/* 科技蓝 */
+[data-theme="blue"] {
+  --accent-rgb: 59 130 246; /* blue-500 */
+  --bg-base: 8 15 34;
+  --ink-rgb: 255 255 255;
+  --surface-rgb: 255 255 255;
+  --line-rgb: 255 255 255;
+}
+
+/* 翡翠绿 */
+[data-theme="emerald"] {
+  --accent-rgb: 16 185 129; /* emerald-500 */
+  --bg-base: 7 18 15;
+  --ink-rgb: 255 255 255;
+  --surface-rgb: 255 255 255;
+  --line-rgb: 255 255 255;
+}
+
+/* 梦幻紫 */
+[data-theme="purple"] {
+  --accent-rgb: 168 85 247; /* purple-500 */
+  --bg-base: 18 10 26;
+  --ink-rgb: 255 255 255;
+  --surface-rgb: 255 255 255;
+  --line-rgb: 255 255 255;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgb(var(--ink-rgb) / 0.08) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgb(var(--ink-rgb) / 0.08);
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: rgb(var(--ink-rgb) / 0.15);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background-color: rgb(var(--bg-base));
+}

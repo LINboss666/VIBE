@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>立创样品券凑单助手</title>
+    <meta name="description" content="立创商城样品券一键凑单助手：浏览品牌优惠券、选择商品、自动凑单达标" />
+    <meta name="theme-color" content="#ea580c" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/icon-192x192.png" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="样品券助手" />
+    <script>
+      // 首屏防闪烁：在样式加载前按持久化配置设置主题，默认清新白
+      ;(function () {
+        try {
+          var t = localStorage.getItem("lcsc-theme") || "light";
+          document.documentElement.dataset.theme = t;
+        } catch (e) {}
+      })()
+    </script>
+    <script type="module">
+      if (import.meta.hot?.on) {
+        import.meta.hot.on('vite:error', (error) => {
+          if (error.err) {
+            console.error(
+              [error.err.message, error.err.frame].filter(Boolean).join('\n'),
+            )
+          }
+        })
+      }
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

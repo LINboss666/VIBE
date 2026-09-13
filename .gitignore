@@ -1,0 +1,58 @@
+# ==================== Python ====================
+# 虚拟环境
+.venv/
+venv/
+env/
+# 字节码与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+.python-version
+
+# ==================== Node / 前端构建 ====================
+node_modules/
+dist/
+dist-ssr/
+*.local
+*.log
+
+# 前端依赖锁文件说明：package-lock.json 应提交以确保可复现安装
+
+# ==================== IDE / 编辑器 ====================
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.Trae/
+.trae/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# ==================== 构建产物 / 发布包 ====================
+build/
+release/
+# 注意：release_tpl/（发布模板：使用说明 + 启动脚本）需保留在版本库中
+
+# ==================== 运行时数据与日志（源码模式生成） ====================
+# 挑货缓存、品牌分析、导出文件、日志均为运行时自动生成，不应纳入版本控制
+data/
+backend/data/
+logs/
+debug.log
+
+# 历史导出 / 临时文件
+*.tmp
+*.corrupt
+
+# ==================== 敏感登录态（Cookie 导出） ====================
+cookies.json
+cookies.json.bak
+cookies*.json
+
+# ==================== 操作系统 / 杂项 ====================
+.DS_Store
+Thumbs.db
+Desktop.ini
+.history/
