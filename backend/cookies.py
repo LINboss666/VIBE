@@ -238,8 +238,9 @@ def export_cookies(
 # ===== 登录态验证与"弹出登录窗口→自动回写"流程 =====
 # 立创商城官方登录入口（passport.szlcsc.com 为登录界面）
 LCSC_PASSPORT_URL = "https://passport.szlcsc.com/"
-# 关键登录 Cookie 名称特征（tgc / CAS-SID / auto_login / lsId / DEVICEID 等）
-_LOGIN_HINTS = ("tgc", "cas", "login", "lsid", "deviceid", "sso", "customer_info")
+# 关键登录 Cookie 名称特征（tgc / CAS-SID / auto_login / lsId / customer_info 等）
+# 注意：不含 deviceid——DEVICEID 是设备指纹 Cookie，未登录也会存在，不能作为登录依据
+_LOGIN_HINTS = ("tgc", "cas", "login", "lsid", "sso", "customer_info")
 
 
 def is_lcsc_cookie(c: dict) -> bool:
