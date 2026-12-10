@@ -1,5 +1,11 @@
 # 构建并组装发布目录：PyInstaller exe + 浏览器内核 + 预置数据 + 启动脚本 + 说明
 # 用法：powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1
+# 可选加壳：加 -WithVMP 后，若本机装有 VMProtect，则对 exe 额外执行 VMProtect 保护
+#   powershell -ExecutionPolicy Bypass -File scripts/build_release.ps1 -WithVMP -VMProtectConPath "D:\VMProtect\VMProtect_Con.exe"
+param(
+    [switch]$WithVMP,
+    [string]$VMProtectConPath = ""
+)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -28,5 +34,13 @@ Copy-Item "release_tpl\*" "$rel\" -Force
 Write-Host "[5/5] Clean runtime leftovers (logs / debug.log) ..."
 Remove-Item "$rel\logs" -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item "$rel\debug.log" -Force -ErrorAction SilentlyContinue
+
+if ($WithVMP) {
+    Write-Host "[6/6] VMProtect 加壳 ..."
+    $protectArgs = @("-ExecutionPolicy", "Bypass", "-File", (Join-Path $PSScriptRoot "protect_vmp.ps1"))
+    if ($VMProtectConPath) { $protectArgs += @("-VMProtectConPath", $VMProtectConPath) }
+    & powershell @protectArgs
+    if ($LASTEXITCODE -ne 0) { throw "VMProtect 加壳失败" }
+}
 
 Write-Host "Done: $rel"

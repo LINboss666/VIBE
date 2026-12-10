@@ -56,3 +56,6 @@ cookies*.json
 Thumbs.db
 Desktop.ini
 .history/
+
+# 本地工作区记忆（AI 助手工作日志，不入库）
+.workbuddy/
