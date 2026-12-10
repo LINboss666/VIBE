@@ -11,6 +11,30 @@ from backend.cookies import load_cookies
 logger = logging.getLogger(__name__)
 
 
+# 搜索被反爬重定向到登录页时，弹浏览器引导登录（节流，避免挑货等批量流程反复弹窗）
+_LOGIN_PROMPT_MIN_INTERVAL = 180.0  # 两次弹窗的最小间隔（秒）
+_login_prompt_last_ts = 0.0
+
+
+def _maybe_open_login_page(url: str) -> None:
+    """搜索被重定向到登录页时，在默认浏览器打开登录页引导用户登录（带节流）"""
+    global _login_prompt_last_ts
+    # 仅处理登录页重定向（passport.jlc.com/login 等），避免误开其他页面
+    if not url or "passport" not in url or "login" not in url:
+        return
+    now = time.time()
+    if now - _login_prompt_last_ts < _LOGIN_PROMPT_MIN_INTERVAL:
+        return
+    _login_prompt_last_ts = now
+    try:
+        import webbrowser
+
+        webbrowser.open(url)
+        logger.info("搜索被重定向到登录页，已在浏览器打开登录页: %s", url)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("打开登录页失败: %s", e)
+
+
 LCSC_HUODONG_URL = "https://www.szlcsc.com/huodong.html"
 LCSC_SEARCH_URL = "https://so.szlcsc.com/global.html?k={}"
 LCSC_SEARCH_API_URL = "https://so.szlcsc.com/query/product"
@@ -633,6 +657,8 @@ class LCSCScraper:
             if not next_data_text or "productRecordList" not in next_data_text:
                 logger.warning("搜索页未返回商品数据（可能被反爬挑战）: keyword='%s' page=%d url=%s",
                                brand_name, page_num, page.url)
+                # 被重定向到登录页（passport.jlc.com/login）时，弹浏览器引导登录
+                _maybe_open_login_page(page.url or "")
                 return [], 1
             data = json.loads(next_data_text)
             search_result = (
