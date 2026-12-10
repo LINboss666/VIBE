@@ -187,6 +187,11 @@ npm run build        # 构建前端，产物输出到 dist/（由后端伺服）
 **Q6：macOS / Linux 如何运行？**
 - 脚本为 Windows 专用；请手动创建虚拟环境、安装依赖并运行 `python -m backend.main`，再另开终端 `npm run build` 后访问 `127.0.0.1:8000`。
 
+**Q7：品牌商品只显示约 30 件，没有全部商品？**
+- 立创商城搜索 JSON API（`so.szlcsc.com/query/product`）自 2026 年 12 月起要求登录（未登录返回 411"强制用户登录"），并对非浏览器请求返回 JS 挑战页。
+- 当前爬虫改为解析搜索页（`so.szlcsc.com/global.html`）SSR 内嵌的第 1 页数据，**未登录时单品牌最多返回 30 件**。
+- 登录后（"获取 Cookie"）爬虫会通过浏览器内 fetch 调用搜索 API 继续翻页，恢复完整分页（单品牌最多 2000 件）；建议先"获取 Cookie"再使用挑货/浏览全量商品。
+
 ---
 
 ## 合规说明

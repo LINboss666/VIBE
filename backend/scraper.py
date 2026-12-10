@@ -599,64 +599,111 @@ class LCSCScraper:
             await context.close()
 
     async def _fetch_products_api(self, context: BrowserContext, brand_name: str, page_num: int, page_size: int = 30) -> tuple[list[dict], int]:
-        """调用 so.szlcsc.com/query/product 获取第 page_num 页商品，返回 (商品列表, 总页数)"""
-        logger.info("请求搜索API: keyword='%s' page=%d", brand_name, page_num)
-        payload = {
-            "currentPage": page_num,
-            "pageSize": 30,
-            "catalogIdFilter": "",
-            "brandIdFilter": "",
-            "standardFilter": "",
-            "arrangeFilter": "",
-            "labelFilter": "",
-            "authenticationFilter": "",
-            "keyword": brand_name,
-            "sortNumber": 0,
-            "satisfyStockType": "",
-            "startPrice": "",
-            "endPrice": "",
-            "demandNumber": "",
-            "spotFilter": 1,
-            "discountFilter": 1,
-            "hasDataFile": False,
-            "brandPlaceFilter": "",
-            "secondKeyword": "",
-            "queryParameterValue": "",
-            "lastParamName": "",
-        }
-        resp = await context.request.post(
-            LCSC_SEARCH_API_URL,
-            headers={
-                "content-type": "application/json",
-                "referer": LCSC_SEARCH_URL.format(quote(brand_name, safe="")),
-            },
-            data=json.dumps(payload, ensure_ascii=False),
-            # 显式超时：不依赖 set_default_timeout（驱动连接假死时请求也能在时限内失败返回）
-            timeout=15000,
-        )
-        logger.debug("搜索API响应: HTTP %d (keyword='%s' page=%d)", resp.status, brand_name, page_num)
-        if resp.status != 200:
-            logger.warning("搜索API返回非200状态码: %d (keyword='%s' page=%d)", resp.status, brand_name, page_num)
-            return [], 1
+        """获取第 page_num 页商品，返回 (商品列表, 总页数)
 
+        站点搜索 JSON API（so.szlcsc.com/query/product）已变更：未登录返回 411
+        "强制用户登录"，对非浏览器请求返回 203 JS 挑战页（Node 网络栈无法执行
+        挑战脚本）。因此改为：先浏览器导航到搜索页 so.szlcsc.com/global.html?k=
+        {keyword}，其 SSR 将第 1 页结果内嵌于 __NEXT_DATA__（无需登录）；第 2 页
+        起 SSR 不随 page 参数变化（实测始终返回第 1 页数据），故改在页面内用
+        fetch 调用搜索 API（携带浏览器指纹与登录态，能通过挑战并满足登录要求，
+        未登录时返回 411 则停止翻页，仅返回第 1 页 30 件）。page_size 保留兼容，
+        站点 SSR 固定每页 30 条。
+        """
+        logger.info("请求搜索页: keyword='%s' page=%d", brand_name, page_num)
+        url = LCSC_SEARCH_URL.format(quote(brand_name, safe=""))
+        if page_num > 1:
+            url += f"&page={page_num}"
+        page = await context.new_page()
         try:
-            data = await resp.json()
-            result = data.get("result") or {}
-            search_result = result.get("searchResult") or {}
-            records = search_result.get("productRecordList") or []
+            await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            # 轮询等待 SSR 数据就绪：首响应可能为 WAF 挑战页，其内联 JS 自动
+            # 计算 Cookie 后重载，重载后 __NEXT_DATA__ 内嵌 searchResult 即就绪
+            next_data_text = ""
+            for _ in range(10):
+                try:
+                    next_data_text = await page.evaluate(
+                        "() => document.getElementById('__NEXT_DATA__')?.textContent || ''"
+                    )
+                except Exception:
+                    pass
+                if next_data_text and "productRecordList" in next_data_text:
+                    break
+                await asyncio.sleep(1)
+            if not next_data_text or "productRecordList" not in next_data_text:
+                logger.warning("搜索页未返回商品数据（可能被反爬挑战）: keyword='%s' page=%d url=%s",
+                               brand_name, page_num, page.url)
+                return [], 1
+            data = json.loads(next_data_text)
+            search_result = (
+                data.get("props", {}).get("pageProps", {}).get("soData", {}).get("searchResult") or {}
+            )
             count_page = search_result.get("countPage") or 1
             total_count = search_result.get("totalCount")
-            logger.debug("搜索API数据: 本页%d条 总页数%d 总商品数%s", len(records), count_page, total_count)
-            products = [self._product_from_record(rec, brand_name) for rec in records]
-            return products, count_page
-        except (ValueError, TypeError, KeyError) as e:
-            logger.warning("搜索API响应解析失败: %s (keyword='%s' page=%d)", e, brand_name, page_num)
+            if page_num == 1:
+                # 第 1 页直接取 SSR 内嵌数据，无需登录
+                records = search_result.get("productRecordList") or []
+                logger.debug("搜索页数据: 本页%d条 总页数%d 总商品数%s", len(records), count_page, total_count)
+                return [self._product_from_record(rec, brand_name) for rec in records], count_page
+
+            # 第 2 页起：SSR 不随 page 变化，改用页面内 fetch 调搜索 API
+            # （浏览器指纹 + 登录态；未登录返回 411 时返回空，调用方据此停止翻页）
+            payload = {
+                "currentPage": page_num,
+                "pageSize": page_size,
+                "catalogIdFilter": "",
+                "brandIdFilter": "",
+                "standardFilter": "",
+                "arrangeFilter": "",
+                "labelFilter": "",
+                "authenticationFilter": "",
+                "keyword": brand_name,
+                "sortNumber": 0,
+                "satisfyStockType": "",
+                "startPrice": "",
+                "endPrice": "",
+                "demandNumber": "",
+                "spotFilter": 1,
+                "discountFilter": 1,
+                "hasDataFile": False,
+                "brandPlaceFilter": "",
+                "secondKeyword": "",
+                "queryParameterValue": "",
+                "lastParamName": "",
+            }
+            res = await page.evaluate(
+                """async ([url, payload]) => {
+                    const r = await fetch(url, {method: 'POST',
+                        headers: {'content-type': 'application/json'},
+                        body: JSON.stringify(payload)});
+                    return {status: r.status, text: await r.text()};
+                }""",
+                [LCSC_SEARCH_API_URL, payload],
+            )
+            if res.get("status") != 200:
+                logger.warning("搜索API(页面内fetch)返回 %s: keyword='%s' page=%d",
+                               res.get("status"), brand_name, page_num)
+                return [], count_page
             try:
-                snippet = (await resp.text())[:300]
-                logger.debug("响应片段: %s", snippet)
+                body = json.loads(res["text"])
+            except ValueError:
+                logger.warning("搜索API(页面内fetch)响应非JSON: keyword='%s' page=%d", brand_name, page_num)
+                return [], count_page
+            if body.get("ok") is False:
+                logger.warning("搜索API要求登录（未登录，仅返回第1页）: keyword='%s' page=%d", brand_name, page_num)
+                return [], count_page
+            sr = (body.get("result") or {}).get("searchResult") or {}
+            records = sr.get("productRecordList") or []
+            logger.debug("搜索API数据: 本页%d条 总页数%d", len(records), count_page)
+            return [self._product_from_record(rec, brand_name) for rec in records], count_page
+        except Exception as e:
+            logger.warning("搜索页请求/解析失败: %s (keyword='%s' page=%d)", e, brand_name, page_num)
+            return [], 1
+        finally:
+            try:
+                await page.close()
             except Exception:
                 pass
-            return [], 1
 
     def _product_from_record(self, rec: dict, brand_name: str) -> dict:
         """将搜索结果中的单条商品记录转换为统一结构"""
