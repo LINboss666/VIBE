@@ -26,7 +26,7 @@
 | 前端 | React 18 + TypeScript + Vite + TailwindCSS + Zustand + react-router |
 | 后端 | Python 3 + FastAPI + Pydantic |
 | 爬虫 | Playwright（chromium）、requests（轻量 JSON API） |
-| 构建/发布 | Vite、PyInstaller（打包 exe，可选） |
+| 构建/发布 | Vite、Nuitka（编译打包 exe，增强反编译难度） |
 
 ---
 
@@ -128,6 +128,25 @@ npm run build        # 构建前端，产物输出到 dist/（由后端伺服）
 ```
 
 启动后浏览器访问 **http://127.0.0.1:8000** 即可使用。
+
+---
+
+## 打包发布（Nuitka）
+
+将 Python 代码编译为 C 再编译为原生 exe，相比 PyInstaller 更难被反编译还原。
+
+```powershell
+# 一次性准备：安装 Nuitka 与 C 编译器（MinGW-w64）
+.venv\Scripts\pip install nuitka ordered-set zstandard -i https://pypi.tuna.tsinghua.edu.cn/simple
+winget install BrechtSanders.WinLibs.POSIX.UCRT    # 或让 Nuitka 首次自动下载
+
+# 编译打包 + 组装发布目录（exe + 浏览器内核 + 数据 + 启动脚本）
+powershell -ExecutionPolicy Bypass -File scripts\build_nuitka.ps1
+# 可选：加 VMProtect 壳
+powershell -ExecutionPolicy Bypass -File scripts\build_nuitka.ps1 -WithVMP -VMProtectConPath "D:\VMProtect\VMProtect_Con.exe"
+```
+
+> 说明：Nuitka 首次构建会自动下载其指定的 MinGW gcc（约 250MB，GitHub 直连较慢，可用 aria2 多线程加速）；产物为 `release\LCSC-Coupon-Helper\`。旧 PyInstaller 方式见 `scripts\build_release.ps1`。
 
 ---
 

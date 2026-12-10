@@ -17,8 +17,9 @@ Write-Host "[1/4] PyInstaller 构建 exe ..."
 & ".venv\Scripts\pyinstaller.exe" --noconfirm --clean --distpath release --workpath build/backend LCSC-Helper.spec
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller 构建失败" }
 
-Write-Host "[2/4] 复制 Playwright 浏览器内核（headless shell + ffmpeg）..."
+Write-Host "[2/4] 复制 Playwright 浏览器内核（完整 Chromium + 无头壳 + ffmpeg）..."
 New-Item -ItemType Directory -Force -Path "$rel\browsers", "$rel\data" | Out-Null
+Copy-Item "$pw\chromium-1148" "$rel\browsers\" -Recurse -Force
 Copy-Item "$pw\chromium_headless_shell-1148" "$rel\browsers\" -Recurse -Force
 Copy-Item "$pw\ffmpeg-1010" "$rel\browsers\" -Recurse -Force
 Copy-Item "$pw\.links" "$rel\browsers\" -Force

@@ -10,7 +10,8 @@ import threading
 import time
 from pathlib import Path
 
-_FROZEN = bool(getattr(sys, "frozen", False))
+# 兼容 PyInstaller（sys.frozen）与 Nuitka（__compiled__）两种打包方式
+_FROZEN = bool(getattr(sys, "frozen", False)) or "__compiled__" in globals()
 
 if _FROZEN:
     # 可写目录定位到 exe 所在目录（与 backend/paths.py 保持一致）
