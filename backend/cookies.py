@@ -238,7 +238,11 @@ def export_cookies(
 # ===== 登录态验证与"弹出登录窗口→自动回写"流程 =====
 # 立创商城官方登录入口（passport.szlcsc.com 为登录界面）
 LCSC_PASSPORT_URL = "https://passport.szlcsc.com/"
-# 关键登录 Cookie 名称特征（tgc / CAS-SID / auto_login / lsId / customer_info 等）
+# 立创登录票据 Cookie 名：JLC CAS 单点登录的 TGC（Ticket Granting Cookie）。
+# 任意登录方式（微信/手机/账号）成功都会下发 tgc，是判定"已登录立创"的权威依据。
+LOGIN_TICKET_NAME = "tgc"
+
+# 次要登录 Cookie 名称特征（用于统计展示，不作为登录判定的权威依据）
 # 注意：不含 deviceid——DEVICEID 是设备指纹 Cookie，未登录也会存在，不能作为登录依据
 _LOGIN_HINTS = ("tgc", "cas", "login", "lsid", "sso", "customer_info")
 
@@ -247,6 +251,20 @@ def is_lcsc_cookie(c: dict) -> bool:
     """是否为立创系（szlcsc / jlc）域名的 Cookie"""
     d = (c.get("domain") or "").lower()
     return "szlcsc" in d or "jlc" in d
+
+
+def find_login_ticket(cookies: list[dict]) -> dict | None:
+    """查找立创登录票据 tgc Cookie（不过滤过期）；不存在返回 None"""
+    for c in cookies:
+        if (c.get("name") or "").lower() == LOGIN_TICKET_NAME and is_lcsc_cookie(c):
+            return c
+    return None
+
+
+def ticket_expired(ticket: dict) -> bool:
+    """判断 tgc 票据是否已过期（expires 为 -1/0/None 视为会话 Cookie，不过期）"""
+    e = ticket.get("expires")
+    return isinstance(e, (int, float)) and e > 0 and e < time.time()
 
 
 def login_cookie_stats(cookies: list[dict]) -> tuple[int, float | None]:
@@ -266,13 +284,15 @@ def login_cookie_stats(cookies: list[dict]) -> tuple[int, float | None]:
 
 
 def has_login_cookies(cookies: list[dict]) -> bool:
-    """判断是否存在立创登录 Cookie（用于登录窗口的自动完成检测）"""
-    return login_cookie_stats(cookies)[0] > 0
+    """判断是否已登录立创：拿到且未过期的 tgc 登录票据为准（登录窗口自动完成检测）"""
+    t = find_login_ticket(cookies)
+    return t is not None and not ticket_expired(t)
 
 
 def _static_validate(storage: dict | None) -> dict:
     """静态验证：仅基于 cookies.json 内容判定登录态（不做网络探测，快速返回）
 
+    判定依据：是否存在有效的立创登录票据 tgc（拿到 tgc 即视为已登录）。
     Returns: {valid, reason, detail, lcsc_count, login_count, earliest_expiry}
     """
     if not storage:
@@ -287,29 +307,30 @@ def _static_validate(storage: dict | None) -> dict:
     cookies = storage.get("cookies", [])
     lcsc = [c for c in cookies if is_lcsc_cookie(c)]
     login_count, earliest = login_cookie_stats(cookies)
-    if login_count == 0:
+    ticket = find_login_ticket(cookies)
+    if ticket is None:
         return {
             "valid": False,
-            "reason": "no_login_cookie",
-            "detail": "未检测到立创登录 Cookie，登录态无效",
-            "lcsc_count": len(lcsc),
-            "login_count": 0,
-            "earliest_expiry": None,
-        }
-    now = time.time()
-    if earliest is not None and earliest < now:
-        return {
-            "valid": False,
-            "reason": "session_expired",
-            "detail": "登录 Cookie 已过期，需重新登录",
+            "reason": "no_login_ticket",
+            "detail": "未检测到立创登录票据 tgc，登录态无效（可能登录的是其他网站，或登录未生效）",
             "lcsc_count": len(lcsc),
             "login_count": login_count,
             "earliest_expiry": earliest,
         }
+    # tgc 存在，检查其是否已过期
+    if ticket_expired(ticket):
+        return {
+            "valid": False,
+            "reason": "session_expired",
+            "detail": "登录票据 tgc 已过期，需重新登录",
+            "lcsc_count": len(lcsc),
+            "login_count": login_count,
+            "earliest_expiry": ticket.get("expires"),
+        }
     return {
         "valid": True,
         "reason": "ok",
-        "detail": "登录 Cookie 有效期正常",
+        "detail": "已检测到立创登录票据 tgc，登录态有效",
         "lcsc_count": len(lcsc),
         "login_count": login_count,
         "earliest_expiry": earliest,
@@ -545,12 +566,11 @@ def acquire_latest_cookies(
                 # 浏览器未安装/未找到配置目录：无需重试，直接抛出
                 raise e
             cookies = (state or {}).get("cookies", [])
-            login_count, _ = login_cookie_stats(cookies)
-            if login_count == 0:
+            if find_login_ticket(cookies) is None:
                 raise RuntimeError(
-                    "新导出的 Cookie 中未检测到立创登录态，请确认已在浏览器登录立创商城后重试"
+                    "新导出的 Cookie 中未检测到立创登录票据 tgc，请确认已在浏览器登录立创商城（www.szlcsc.com）后重试"
                 )
-            log(f"[成功] 已获取最新 Cookie {len(cookies)} 个（含登录态 {login_count} 个）→ {path}")
+            log(f"[成功] 已获取最新 Cookie {len(cookies)} 个（含立创登录票据 tgc）→ {path}")
             return path, len(cookies)
         except Exception as e:  # noqa: BLE001
             last_error = e
