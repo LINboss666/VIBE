@@ -505,6 +505,9 @@ class ProductInput(BaseModel):
     price_tiers: list[PriceTierInput] | None = None
     product_url: str = Field(default="", max_length=500)
     brand_name: str = Field(default="", max_length=100)
+    # 商品品类（用于券的品类范围校验）：product_type 为立创原生分类名（如 "贴片电容(MLCC)"），product_type_code 为分类编码
+    product_type: str = Field(default="", max_length=100)
+    product_type_code: str = Field(default="", max_length=50)
 
 
 class CalculateRequest(BaseModel):
@@ -516,8 +519,10 @@ class CalculateRequest(BaseModel):
     coupon_amount: float | None = Field(default=None, ge=0, le=1e7, allow_inf_nan=False)
 
 
-# 计算并发上限：同时最多 2 个 CPU 计算任务，超出立刻 429（避免占满线程池 / 长时间占用）
+# 计算并发上限：同时最多 2 个 CPU 计算任务在算；其余请求排队等待（最多 _CALC_QUEUE_TIMEOUT 秒），
+# 等不到槽位才返回 429（避免瞬间突发并发全部被拒，也避免占满线程池 / 长时间占用）
 _CALC_SEMAPHORE = asyncio.Semaphore(2)
+_CALC_QUEUE_TIMEOUT = 2.0
 
 
 def _find_coupon(coupon_id: str) -> dict | None:
@@ -557,6 +562,38 @@ def _norm_brand(s: str) -> str:
     return re.sub(r"\s+", "", (s or "")).casefold()
 
 
+def _split_scope_tokens(raw: str) -> list[str]:
+    """把券的 catalog_names / catalog_ids 拆成规范化的 token 列表。"""
+    return [t for t in (re.sub(r"\s+", "", x).casefold() for x in re.split(r"[,，、;；|/\s]+", raw or "")) if t]
+
+
+def _product_in_coupon_catalog(coupon: dict, p: dict) -> bool | None:
+    """校验收到的商品是否在券的品类范围内（04）。
+
+    券没有品类限制（catalog_names/catalog_ids 均为空）→ 返回 True（仅品牌范围）。
+    有品类限制：
+      - 券的 catalog_ids 与商品 product_type_code 精确相等 → True；
+      - 券的品类名 token 与商品 product_type（规范化后）互为包含 → True；
+      - 商品缺少品类信息（product_type / product_type_code 均为空）→ None（无法确认）；
+      - 其余 → False。
+    """
+    names = _split_scope_tokens(str(coupon.get("catalog_names") or ""))
+    ids = _split_scope_tokens(str(coupon.get("catalog_ids") or ""))
+    if not names and not ids:
+        return True
+    ptype = _norm_brand(p.get("product_type") or "")
+    pcode = _norm_brand(p.get("product_type_code") or "")
+    if ids and pcode and pcode in ids:
+        return True
+    if names and ptype:
+        for t in names:
+            if t and (t in ptype or ptype in t):
+                return True
+    if not ptype and not pcode:
+        return None  # 商品没有品类信息，无法确认
+    return False
+
+
 @app.post("/api/calculate")
 async def calculate(req: CalculateRequest):
     """凑单计算：优先按真实优惠券（coupon_id）；也支持手动门槛（threshold）。
@@ -593,6 +630,7 @@ async def calculate(req: CalculateRequest):
     excluded_products: list[dict] = []
     if mode == "coupon":
         scope_brand = _norm_brand(coupon.get("brand_name") or "")
+        catalog_label = str(coupon.get("catalog_names") or "").strip()
         eligible = []
         for p in products:
             pb = _norm_brand(p.get("brand_name") or "")
@@ -602,16 +640,25 @@ async def calculate(req: CalculateRequest):
             if scope_brand and pb != scope_brand:
                 excluded_products.append({"product_id": p.get("product_id"), "reason": f"不在券适用品牌「{coupon.get('brand_name')}」内"})
                 continue
+            in_cat = _product_in_coupon_catalog(coupon, p)
+            if in_cat is False:
+                excluded_products.append({"product_id": p.get("product_id"), "reason": f"不在券适用品类「{catalog_label}」内"})
+                continue
+            if in_cat is None:
+                excluded_products.append({"product_id": p.get("product_id"), "reason": f"商品缺少品类信息，无法确认是否在券适用品类「{catalog_label}」内"})
+                continue
             eligible.append(p)
         products = eligible
 
     if not products:
         raise HTTPException(status_code=422, detail="没有可参与计算的有效商品（均不在券适用范围内）")
 
-    # ---------- 3) 计算（线程池 + 并发上限，不阻塞事件循环） ----------
-    if _CALC_SEMAPHORE.locked():
-        raise HTTPException(status_code=429, detail="凑单计算繁忙，请稍后重试")
-    async with _CALC_SEMAPHORE:
+    # ---------- 3) 计算（线程池 + 并发上限 + 排队等待，不阻塞事件循环） ----------
+    try:
+        await asyncio.wait_for(_CALC_SEMAPHORE.acquire(), timeout=_CALC_QUEUE_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=429, detail="凑单计算繁忙，请稍后重试") from None
+    try:
         try:
             res = await asyncio.to_thread(solve_combo, products, threshold)
         except ComboInputError as e:
@@ -619,11 +666,13 @@ async def calculate(req: CalculateRequest):
         except Exception:  # noqa: BLE001
             logger.exception("凑单计算异常")
             raise HTTPException(status_code=500, detail="凑单计算异常，请查看服务日志") from None
+    finally:
+        _CALC_SEMAPHORE.release()
 
     # ---------- 4) 金额口径 ----------
     thr_d = Decimal(str(threshold)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     total_d = Decimal(str(res.get("total_price") or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    # 舍入一致性：solve_combo 内部已对"分位小计合计不足门槛"做了抬高 1 分重算兜底（见 calculator.solve_combo）。
+    # solve_combo 直接以“分位小计”为状态求解（小计按分四舍五入后再比较门槛），这里无需再补偿舍入
     meet = res["status"] in ("optimal", "timeout") and bool(res.get("items")) and total_d >= thr_d
     excess_d = (total_d - thr_d) if meet else Decimal("0.00")
     discount_d: Decimal | None = None
@@ -631,6 +680,8 @@ async def calculate(req: CalculateRequest):
         discount_d = min(Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), total_d)
     payable_d = (total_d - discount_d) if (discount_d is not None and meet) else None
 
+    # 估算标记：近似解（预算耗尽）或含库存未知商品 → estimated=true（界面展示“含估算项”徽标）
+    estimated = bool(res.get("approximate")) or any(bool(it.get("estimated")) for it in res.get("items") or [])
     combo = None
     if meet:
         combo = {
@@ -640,7 +691,7 @@ async def calculate(req: CalculateRequest):
             "discount_amount": float(discount_d) if discount_d is not None else None,
             "payable": float(payable_d) if payable_d is not None else None,
             "meet_threshold": True,
-            "estimated": bool(res.get("approximate")),
+            "estimated": estimated,
         }
     resp = {
         "mode": mode,
@@ -662,6 +713,7 @@ async def calculate(req: CalculateRequest):
         "eligible_count": len(products),
         "proven_infeasible": bool(res.get("proven_infeasible")),
         "approximate": bool(res.get("approximate")),
+        "estimated": estimated,
         "message": res.get("message") or "",
         "elapsed_ms": res.get("elapsed_ms"),
     }

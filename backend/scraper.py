@@ -1011,6 +1011,8 @@ class LCSCScraper:
             "stock": stock,
             "stock_status": "in_stock" if stock > 10 else ("low_stock" if stock > 0 else "out_of_stock"),
             "moq": moq,
+            # 购买步长：搜索接口未提供独立的步长字段，按 1 处理（可买数量 = moq + k*1）
+            "step": 1,
             "min_buy_number": min_buy,
             "encapsulation_number": encap_num,
             "encapsulation_unit": encap_unit or "",

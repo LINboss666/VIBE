@@ -11,6 +11,8 @@ import {
   comboInfoFrom,
   describeFailure,
   getCombo,
+  mapWithConcurrency,
+  retryOnBusy,
   type CandidatePlan,
   type ComboInfo,
 } from "@/lib/combo";
@@ -68,7 +70,7 @@ export default function ComboBar() {
           setError("优惠金额需为不小于 0 的数字（留空表示优惠未知，只做估算）");
           return;
         }
-        const res = await calculateCombo(buildManualRequest(selectedProducts, thr, amount));
+        const res = await retryOnBusy(() => calculateCombo(buildManualRequest(selectedProducts, thr, amount)));
         info = comboInfoFrom(res);
         if (info) items = getCombo(res)?.items ?? null;
         else setError(`未找到满足门槛的组合：${describeFailure(res)}`);
@@ -77,9 +79,10 @@ export default function ComboBar() {
           setError("所选商品在当前券列表里没有可用样品券（券数据未加载或该品牌无券），可改用「手动门槛」估算");
           return;
         }
-        // 对每张候选券分别计算（后端按券的适用范围过滤商品），再统一比较
-        const settled = await Promise.allSettled(
-          candidates.map((c) => calculateCombo(buildCouponRequest(selectedProducts, c.coupon_id)))
+        // 对每张候选券分别计算（后端按券的适用范围过滤商品），再统一比较。
+        // 与后端计算槽位一致：前端并发限制为 2，并对 429（繁忙）自动重试，避免"后几张券被打成 429 被静默忽略"
+        const settled = await mapWithConcurrency(candidates, 2, (c) =>
+          retryOnBusy(() => calculateCombo(buildCouponRequest(selectedProducts, c.coupon_id)))
         );
         const plans: CandidatePlan[] = [];
         settled.forEach((r, i) => {
@@ -91,6 +94,10 @@ export default function ComboBar() {
         if (best) {
           info = comboInfoFrom(best.response);
           items = getCombo(best.response)?.items ?? null;
+          if (info && failNotes.length > 0) {
+            // 重试后仍有券没算出来：给出方案，但明确提示结果可能不是最优
+            info = { ...info, notes: [`另有 ${failNotes.length} 张候选券未计算成功（${failNotes[0]}），当前结果可能不是最优，可稍后重试`] };
+          }
         } else {
           const notes = plans.map((p) => `${p.coupon.coupon_name || p.coupon.coupon_id}：${describeFailure(p.response)}`).concat(failNotes);
           setError(notes.length ? `所选券都没有可用方案 — ${notes[0]}` : "没有可用的凑单方案");
@@ -101,7 +108,7 @@ export default function ComboBar() {
           setError("所选优惠券已失效，请重新选择");
           return;
         }
-        const res = await calculateCombo(buildCouponRequest(selectedProducts, c.coupon_id));
+        const res = await retryOnBusy(() => calculateCombo(buildCouponRequest(selectedProducts, c.coupon_id)));
         info = comboInfoFrom(res);
         if (info) items = getCombo(res)?.items ?? null;
         else setError(`${c.coupon_name || "所选券"} 无法凑单：${describeFailure(res)}`);
@@ -150,7 +157,9 @@ export default function ComboBar() {
                 <option value="auto">自动选券（推荐实付最低）</option>
                 {candidates.map((c) => (
                   <option key={c.coupon_id} value={c.coupon_id}>
-                    {`${c.brand_name} · ${c.coupon_name || `满${c.threshold}减${c.amount}`}`}
+                    {`${c.brand_name} · ${c.coupon_name || `满${c.threshold}减${c.amount}`}${
+                      c.catalog_names ? `（限${c.catalog_names}）` : c.scope === "brand+catalog" ? "（限品类）" : ""
+                    }`}
                   </option>
                 ))}
                 <option value="manual">手动门槛（估算）</option>

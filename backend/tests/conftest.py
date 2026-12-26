@@ -16,6 +16,8 @@ if str(ROOT) not in sys.path:
 
 
 def _reset_runtime():
+    import asyncio
+
     import backend.cache as cache_mod
     import backend.main as main
     import backend.pick as pick
@@ -31,6 +33,8 @@ def _reset_runtime():
     main._rec_fail.update(ts=0.0, payload=None)
     main._PICK_TASK.clear()
     main._COOKIE_TASKS.clear()
+    # 并发信号量绑定首次等待时的事件循环；每个用例/客户端都是新 loop，这里重置为未绑定状态
+    main._CALC_SEMAPHORE = asyncio.Semaphore(2)
 
 
 @pytest.fixture()
@@ -71,7 +75,7 @@ def seed_brands():
     brands = [
         {
             "brand_id": "lcsc_101", "brand_id_source": "lcsc", "brand_name": "甲",
-            "coupon_amount": 30, "coupon_threshold": 50, "coupon_count": 2,
+            "coupon_amount": 30, "coupon_threshold": 50, "coupon_count": 4,
             "coupons": [
                 {"coupon_id": "cp1", "coupon_name": "满20减15", "amount": 15.0, "threshold": 20.0,
                  "brand_name": "甲", "brand_names_raw": "甲", "brand_ids": "101",
@@ -79,6 +83,14 @@ def seed_brands():
                 {"coupon_id": "cp2", "coupon_name": "满50减30", "amount": 30.0, "threshold": 50.0,
                  "brand_name": "甲", "brand_names_raw": "甲", "brand_ids": "101",
                  "catalog_names": "", "catalog_ids": "", "target_url": "", "scope": "brand"},
+                # 限品类的券：仅“贴片电容”类目可用（catalog_names 按名称包含匹配）
+                {"coupon_id": "cp4", "coupon_name": "满20减10（限贴片电容）", "amount": 10.0, "threshold": 20.0,
+                 "brand_name": "甲", "brand_names_raw": "甲", "brand_ids": "101",
+                 "catalog_names": "贴片电容", "catalog_ids": "", "target_url": "", "scope": "brand+catalog"},
+                # 限品类的券：按品类编码 catalog_ids 精确匹配
+                {"coupon_id": "cp5", "coupon_name": "满20减10（限编码5）", "amount": 10.0, "threshold": 20.0,
+                 "brand_name": "甲", "brand_names_raw": "甲", "brand_ids": "101",
+                 "catalog_names": "", "catalog_ids": "5", "target_url": "", "scope": "brand+catalog"},
             ],
         },
         {

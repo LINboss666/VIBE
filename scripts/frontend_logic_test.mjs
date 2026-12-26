@@ -135,4 +135,94 @@ test("手动门槛请求：未给优惠金额时省略 coupon_amount（未知→
   assert.equal("stock" in r3.products[0], false);
 });
 
+
+// ---------- 05：step / 品类字段贯通 ----------
+test("buildProductInput 透传 step / product_type / product_type_code；缺省 step=1", () => {
+  const req = m.buildCouponRequest(
+    [product({ step: 5, moq: 10, product_type: "贴片电容(MLCC)", product_type_code: "1" })],
+    "cp1"
+  );
+  const p = req.products[0];
+  assert.equal(p.step, 5);
+  assert.equal(p.moq, 10);
+  assert.equal(p.product_type, "贴片电容(MLCC)");
+  assert.equal(p.product_type_code, "1");
+  const p2 = m.buildProductInput(product({ step: undefined }));
+  assert.equal(p2.step, 1); // 商品数据没有步长 → 显式按 1 传递
+  const p3 = m.buildProductInput(product({ step: 0 }));
+  assert.equal(p3.step, 1);
+});
+
+// ---------- 05：估算标记贯通 ----------
+test("comboInfoFrom：任一行库存未知（item.estimated）或响应 estimated → info.estimated=true", () => {
+  const res = response();
+  res.combinations[0].items = [{ product_id: "C1", product_name: "P1", price: 21, quantity: 1, subtotal: 21, estimated: true }];
+  const info = m.comboInfoFrom(res);
+  assert.equal(info.estimated, true);
+  assert.deepEqual(info.notes, []);
+  const res2 = response({ estimated: true });
+  assert.equal(m.comboInfoFrom(res2).estimated, true);
+  assert.equal(m.comboInfoFrom(response()).estimated, false);
+});
+test("breakdownLines 追加 notes 提示", () => {
+  const info = m.comboInfoFrom(response());
+  info.notes = ["另有 1 张候选券未计算成功（繁忙），当前结果可能不是最优"];
+  const text = m.breakdownLines(info).join("\n");
+  assert.match(text, /注意: 另有 1 张候选券未计算成功/);
+});
+
+// ---------- 01：自动选券的并发限制与 429 重试 ----------
+test("mapWithConcurrency：并发不超过 limit=2，结果按输入顺序，单个失败不影响其它", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const items = [1, 2, 3, 4, 5];
+  const out = await m.mapWithConcurrency(items, 2, async (x) => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((r) => setTimeout(r, 5));
+    active -= 1;
+    if (x === 3) throw new Error("boom-3");
+    return x * 10;
+  });
+  assert.equal(maxActive, 2);                    // 同时最多 2 个（与后端 2 个计算槽位一致）
+  assert.equal(out.length, 5);
+  assert.deepEqual(out.map((r) => r.status), ["fulfilled", "fulfilled", "rejected", "fulfilled", "fulfilled"]);
+  assert.equal(out[0].value, 10);
+  assert.equal(out[4].value, 50);
+  assert.match(out[2].reason.message, /boom-3/);
+});
+test("mapWithConcurrency：空数组安全返回 []", async () => {
+  assert.deepEqual(await m.mapWithConcurrency([], 2, async (x) => x), []);
+});
+test("retryOnBusy：429（繁忙）会重试并最终成功", async () => {
+  let calls = 0;
+  const val = await m.retryOnBusy(async () => {
+    calls += 1;
+    if (calls <= 2) throw Object.assign(new Error("凑单计算繁忙，请稍后重试"), { status: 429 });
+    return "ok";
+  }, { retries: 3, delayMs: 1 });
+  assert.equal(val, "ok");
+  assert.equal(calls, 3);
+});
+test("retryOnBusy：非瞬时错误（422）不重试，直接抛出；超过重试次数抛出最后的 429", async () => {
+  let calls = 0;
+  await assert.rejects(
+    () => m.retryOnBusy(async () => { calls += 1; throw Object.assign(new Error("没有可参与计算的有效商品"), { status: 422 }); }, { retries: 3, delayMs: 1 }),
+    /没有可参与计算的有效商品/
+  );
+  assert.equal(calls, 1);
+  let calls2 = 0;
+  await assert.rejects(
+    () => m.retryOnBusy(async () => { calls2 += 1; throw Object.assign(new Error("凑单计算繁忙，请稍后重试"), { status: 429 }); }, { retries: 2, delayMs: 1 }),
+    /繁忙/
+  );
+  assert.equal(calls2, 3); // 首次 + 2 次重试
+});
+test("isBusyError / isTransientError 判定", () => {
+  assert.equal(m.isBusyError(Object.assign(new Error("x"), { status: 429 })), true);
+  assert.equal(m.isBusyError(new Error("凑单计算繁忙，请稍后重试")), true);
+  assert.equal(m.isBusyError(new Error("其他错误")), false);
+  assert.equal(m.isTransientError(new Error("无法连接后端服务")), true);
+});
+
 console.log(`\nfrontend logic tests: ${passed} passed`);

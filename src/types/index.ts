@@ -92,6 +92,8 @@ export interface Product {
   stock: number;
   stock_status: "in_stock" | "low_stock" | "out_of_stock";
   moq: number;
+  /** 购买步长：可买数量 = moq + k*step（商城未提供时按 1） */
+  step?: number;
   min_buy_number?: number;
   encapsulation_number?: number;
   encapsulation_unit?: string;
@@ -185,6 +187,8 @@ export interface CalculateResponse {
   eligible_count: number;
   proven_infeasible: boolean;
   approximate: boolean;
+  /** 结果含估算项（近似解或库存未知的商品） */
+  estimated?: boolean;
   message: string;
   elapsed_ms: number | null;
 }
@@ -228,6 +232,9 @@ export interface CouponsResponse {
 export interface CalculateProductInput {
   product_id: string;
   product_name?: string;
+  /** 商品品类（券的品类范围校验用） */
+  product_type?: string;
+  product_type_code?: string;
   /** 单价（元，> 0） */
   price: number;
   /** 最小起订量（>= 1） */

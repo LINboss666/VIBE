@@ -30,6 +30,8 @@ export interface ComboInfo {
   estimated: boolean;
   /** 未达标/无解时为 false */
   meetThreshold: boolean;
+  /** 附加提示（如：另有 N 张候选券未计算成功，结果可能不是最优） */
+  notes: string[];
 }
 
 export interface CandidatePlan {
@@ -37,7 +39,13 @@ export interface CandidatePlan {
   response: CalculateResponse;
 }
 
-/** 商品 → 计算接口入参（保留品牌、名称、阶梯价，供后端复核券适用范围与按实际数量计价） */
+/**
+ * 商品 → 计算接口入参（05 贯通）：
+ * - 品牌 + 品类（product_type / product_type_code）：供后端复核券的适用范围（品牌 + 品类）；
+ * - moq / step（购买步长；商品数据未给时为 1）：可买数量 = moq + k*step；
+ * - stock：仅当为有限数字时传；否则省略 → 后端按“库存未知”处理并在结果中标注估算；
+ * - price_tiers：整单阶梯价（按实际购买数量取所在档单价）。
+ */
 export function buildProductInput(p: Product): CalculateProductInput {
   const input: CalculateProductInput = {
     product_id: p.product_id,
@@ -47,6 +55,10 @@ export function buildProductInput(p: Product): CalculateProductInput {
     brand_name: p.brand_name,
     product_url: p.product_url,
   };
+  const step = Number(p.step);
+  input.step = Number.isFinite(step) && step >= 1 ? Math.round(step) : 1;
+  if (p.product_type) input.product_type = p.product_type;
+  if (p.product_type_code) input.product_type_code = p.product_type_code;
   if (typeof p.stock === "number" && Number.isFinite(p.stock)) input.stock = p.stock;
   if (Array.isArray(p.price_tiers) && p.price_tiers.length > 0) {
     input.price_tiers = p.price_tiers.map((t) => ({ start: t.start, price: t.price }));
@@ -122,6 +134,13 @@ export function bestPlan(plans: CandidatePlan[]): CandidatePlan | null {
 export function comboInfoFrom(res: CalculateResponse): ComboInfo | null {
   const combo = getCombo(res);
   if (!combo) return null;
+  // 估算标记贯通：近似解 / 响应级 estimated / 任一明细行库存未知（estimated）
+  const items = combo.items || [];
+  const estimated =
+    combo.estimated === true ||
+    res.approximate === true ||
+    res.estimated === true ||
+    items.some((it) => it.estimated === true);
   return {
     mode: res.mode,
     couponId: res.coupon?.coupon_id ?? null,
@@ -132,8 +151,9 @@ export function comboInfoFrom(res: CalculateResponse): ComboInfo | null {
     excessAmount: combo.excess_amount,
     discountAmount: combo.discount_amount,
     payable: combo.payable,
-    estimated: combo.estimated === true || res.approximate === true,
+    estimated,
     meetThreshold: combo.meet_threshold,
+    notes: [],
   };
 }
 
@@ -160,9 +180,82 @@ export function breakdownLines(info: ComboInfo): string[] {
     lines.push(`优惠减免: ${formatMoney(info.discountAmount)} | 券后应付: ${formatMoney(info.payable)}`);
   }
   if (info.estimated) lines.push("提示: 含估算项（库存未知或近似解），请以下单页为准");
+  for (const n of info.notes || []) lines.push(`注意: ${n}`);
   return lines;
 }
 
 export function comboItemLine(item: ComboItem): string {
   return `${item.product_id} ${item.product_name} x${item.quantity}  ¥${item.subtotal.toFixed(2)}`;
+}
+
+// ======================= 并发 / 重试（01 自动选券） =======================
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 是否为"计算繁忙"类错误（后端 429：并发槽位排队超时）。 */
+export function isBusyError(e: unknown): boolean {
+  if (!e) return false;
+  const err = e as { status?: number; message?: string };
+  if (err.status === 429) return true;
+  const msg = String(err.message ?? "");
+  return msg.includes("繁忙") || msg.includes("429");
+}
+
+/** 是否为可重试的瞬时错误（繁忙 / 网络层失败）。 */
+export function isTransientError(e: unknown): boolean {
+  if (isBusyError(e)) return true;
+  const msg = String((e as { message?: string })?.message ?? "");
+  return msg.includes("无法连接后端") || msg.includes("Failed to fetch") || msg.includes("NetworkError");
+}
+
+/**
+ * 对可能 429 的调用做有限重试（默认最多 3 次，线性退避 150ms、300ms、450ms）。
+ * 只对瞬时错误重试；其它错误（404/422 等）立即抛出。
+ */
+export async function retryOnBusy<T>(
+  fn: () => Promise<T>,
+  opts: { retries?: number; delayMs?: number } = {}
+): Promise<T> {
+  const retries = opts.retries ?? 3;
+  const delayMs = opts.delayMs ?? 150;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      if (attempt >= retries || !isTransientError(e)) throw e;
+      await sleep(delayMs * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * 限流并发 map：最多同时 limit 个任务在跑，结果按输入顺序返回（PromiseSettledResult 语义，单个失败不影响其它）。
+ * 自动选券时用它把并发压到 2，与后端计算槽位数一致，避免自己的请求互相打成 429。
+ */
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<PromiseSettledResult<R>[]> {
+  const results: PromiseSettledResult<R>[] = new Array(items.length);
+  let next = 0;
+  const width = Math.max(1, Math.min(limit, items.length || 1));
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const idx = next;
+      next += 1;
+      try {
+        results[idx] = { status: "fulfilled", value: await fn(items[idx], idx) };
+      } catch (e) {
+        results[idx] = { status: "rejected", reason: e };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: width }, () => worker()));
+  return results;
 }

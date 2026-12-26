@@ -6,6 +6,8 @@ import time
 
 import pytest
 
+from decimal import Decimal, ROUND_HALF_UP
+
 from backend.calculator import ComboInputError, solve_combo
 from conftest import seed_brands
 
@@ -62,10 +64,26 @@ def test_step_semantics():
 
 def test_sub_cent_unit_price():
     r = solve_combo([{"product_id": "A", "price": 0.0038, "moq": 1, "step": 1, "stock": 1000}], 3.8)
-    assert r["status"] == "optimal" and r["total_price"] == 3.8 and _by_id(r) == {"A": 1000}
-    # 分以下精度参与计算：0.0038*999 = 3.7962 < 3.80 不够
+    # 按分位小计口径：999 件 = 3.7962 → 小计 3.80 已达标，且精确金额比 1000 件更低 → 最优 999 件
+    assert r["status"] == "optimal" and r["total_price"] == 3.8 and _by_id(r) == {"A": 999}
+    assert r["items"][0]["subtotal"] == 3.8
+    r_1000 = solve_combo([{"product_id": "A", "price": 0.0038, "stock": 1000}], 3.8)
+    assert r_1000["status"] == "optimal" and r_1000["total_price"] == 3.8
+    # 按“行小计四舍五入到分”的结算口径：0.0038×999 = 3.7962 → 小计 3.80 ≥ 门槛 3.80 → 可行
     r2 = solve_combo([{"product_id": "A", "price": 0.0038, "stock": 999}], 3.8)
-    assert r2["status"] == "infeasible"
+    assert r2["status"] == "optimal" and r2["total_price"] == 3.8 and _by_id(r2) == {"A": 999}
+    # 0.0038×998 = 3.7924 → 小计 3.79 < 3.80 → 无解
+    r3 = solve_combo([{"product_id": "A", "price": 0.0038, "stock": 998}], 3.8)
+    assert r3["status"] == "infeasible"
+
+
+def test_rounding_before_feasibility_check():
+    """门槛 1 元、单价 0.995 元、库存 1 件：小计四舍五入为 1.00 → 应可行（不能按未舍入 0.995 提前判无解）。"""
+    r = solve_combo([{"product_id": "A", "price": 0.995, "stock": 1}], 1)
+    assert r["status"] == "optimal" and r["total_price"] == 1.0 and _by_id(r) == {"A": 1}
+    # 0.994 → 小计 0.99 < 1.00 → 确实无解
+    r2 = solve_combo([{"product_id": "A", "price": 0.994, "stock": 1}], 1)
+    assert r2["status"] == "infeasible" and r2["proven_infeasible"] is True
 
 
 @pytest.mark.parametrize("bad", [
@@ -97,13 +115,21 @@ def test_infeasible_is_fast_and_proven():
     assert dt < 0.05
 
 
-def test_memory_guard_returns_too_large():
-    # 500 种商品 × 门槛 400 元 → 快照估算 500MB，超出 200MB 预算 → 直接 too_large（不分配大位集）
-    items = [{"product_id": f"P{i}", "price": 1.0, "stock": 10} for i in range(500)]
-    t = time.perf_counter()
-    r = solve_combo(items, 400)
+def test_limits_return_too_large():
+    # 门槛超过上限（> 50,000 元）→ too_large
+    items = [{"product_id": f"P{i}", "price": 1.0, "stock": 10} for i in range(10)]
+    r = solve_combo(items, 60000)
     assert r["status"] == "too_large" and r["items"] == [] and r["message"]
+    # 快照内存估算超限：500 商品 × 门槛 20000 元 → 500×2×2,000,000 bit/8 = 250MB > 200MB → too_large（不分配大位集）
+    many = [{"product_id": f"P{i}", "price": 1.0, "stock": 10} for i in range(500)]
+    t = time.perf_counter()
+    r2 = solve_combo(many, 20000)
+    assert r2["status"] == "too_large" and r2["items"] == [] and r2["message"]
     assert time.perf_counter() - t < 0.2
+    # 500 商品 × 门槛 400 元 → 约 50MB 快照，允许计算且很快
+    t = time.perf_counter()
+    r3 = solve_combo(many, 400)
+    assert r3["status"] == "optimal" and time.perf_counter() - t < 1.0
 
 
 def test_unknown_stock_marked_estimated():
@@ -112,28 +138,51 @@ def test_unknown_stock_marked_estimated():
     assert r["items"][0]["estimated"] is True
 
 
-def test_tiered_pricing_uses_actual_quantity():
-    # 1~9 件 2.0 元/件；≥10 件 0.8 元/件；门槛 19
-    # 无阶梯：q=10 → 20.00；有阶梯：q=11 → 9*2 + 2*0.8 = 19.60 ✓，q=10 → 18.80 不够
+def test_tiered_pricing_flat_tier_rule():
+    """整单阶梯价（分销商 "10+ ¥x" 语义）：达到 10 件后整行按 0.8 元/件计。
+
+    1~9 件 2.0 元/件；≥10 件 0.8 元/件。门槛 8.8 → 11 件 × 0.8 = 8.80 元（不是分段累进的 19.60）。
+    """
     spec = {"product_id": "A", "price": 2.0, "moq": 1, "step": 1, "stock": 100,
             "price_tiers": [{"start": 1, "price": 2.0}, {"start": 10, "price": 0.8}]}
-    r = solve_combo([spec], 19)
-    assert r["status"] == "optimal"
-    assert _by_id(r) == {"A": 11}
-    assert r["total_price"] == 19.6
+    r = solve_combo([spec], 8.8)
+    assert r["status"] == "optimal" and _by_id(r) == {"A": 11} and r["total_price"] == 8.8
+    # 门槛 19：q=9 → 18.00（不够）；q=10 → 8.00；q=23 → 18.40；q=24 → 19.20 ✓（阶梯价下行导致小计非单调）
+    r2 = solve_combo([spec], 19)
+    assert r2["status"] == "optimal" and _by_id(r2) == {"A": 24} and r2["total_price"] == 19.2
+    # 门槛 18：q=9 恰好 18.00 ✓（比 q=10 的 8.00、q=23 的 18.40 都优）
+    r3 = solve_combo([spec], 18)
+    assert r3["status"] == "optimal" and _by_id(r3) == {"A": 9} and r3["total_price"] == 18.0
+    # 行小计 = 数量 × 所在档单价 再按分四舍五入: 11×0.8=8.80
+    assert r3["items"][0]["subtotal"] == 18.0
+
+
+def _line_cents(price, q, tiers=None):
+    """行小计（分）：整单阶梯价 + HALF_UP 到分。"""
+    from decimal import Decimal, ROUND_HALF_UP
+
+    p = price
+    if tiers:
+        for t in sorted(tiers, key=lambda x: x["start"]):
+            if q >= t["start"]:
+                p = t["price"]
+    return int((Decimal(str(p)) * q).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) * 100)
 
 
 def _brute(items, T):
+    """暴力穷举（按分位小计口径）：返回 (合计分, 数量元组) 或 None。"""
     from itertools import product as ip
+
+    target = int((Decimal(str(T)) * 100).to_integral_value(rounding=ROUND_HALF_UP))
     opts = []
     for it in items:
         qs = range(it.get("moq", 1), it["stock"] + 1, it.get("step", 1))
         opts.append([0] + list(qs))
     best = None
     for combo in ip(*opts):
-        tot = round(sum(it["price"] * q for it, q in zip(items, combo)), 6)
-        if tot >= T - 1e-9 and (best is None or tot < best[0] - 1e-9):
-            best = (round(tot, 2), combo)
+        tot = sum(_line_cents(it["price"], q, it.get("price_tiers")) for it, q in zip(items, combo))
+        if tot >= target and (best is None or tot < best[0]):
+            best = (tot, combo)
     return best
 
 
@@ -151,8 +200,44 @@ def test_random_cross_check_against_bruteforce():
             assert r["status"] == "infeasible", (items, T, r)
         else:
             assert r["status"] == "optimal", (items, T, r, b)
-            assert abs(r["total_price"] - b[0]) < 1e-9, (items, T, r, b)
+            assert abs(r["total_price"] - b[0] / 100.0) < 1e-9, (items, T, r, b)
             # 回放：数量合法、金额一致
+            got = {i["product_id"]: i["quantity"] for i in r["items"]}
+            for it in items:
+                q = got.get(it["product_id"], 0)
+                if q:
+                    assert q >= it["moq"] and (q - it["moq"]) % it["step"] == 0 and q <= it["stock"]
+
+
+def test_random_cross_check_with_tiers_rounding_and_step():
+    """含阶梯价/4 位小数单价/步长/舍入 的随机交叉验证（DP 结果与独立暴力穷举逐分比对）。"""
+    random.seed(777)
+    tier_sets = [
+        None,
+        [{"start": 1, "price": 2.0}, {"start": 10, "price": 0.8}],
+        [{"start": 1, "price": 0.995}, {"start": 5, "price": 0.3349}],
+        [{"start": 1, "price": 0.05}, {"start": 20, "price": 0.02}, {"start": 50, "price": 0.012}],
+    ]
+    for _ in range(60):
+        n = random.randint(1, 3)
+        items = []
+        for i in range(n):
+            pr = round(random.choice([0.3349, 0.995, 1.0, 2.0, 0.05, 0.0123, 1.5]), 4)
+            it = {"product_id": f"P{i}", "price": pr, "moq": random.choice([1, 1, 2, 3]),
+                  "step": random.choice([1, 1, 2, 3]), "stock": random.randint(1, 12)}
+            ts = random.choice(tier_sets)
+            if ts:
+                it["price_tiers"] = ts
+                it["price"] = ts[0]["price"]
+            items.append(it)
+        T = random.choice([1, 3.8, 5, 8.8, 16, 19])
+        r = solve_combo(items, T)
+        b = _brute(items, T)
+        if b is None:
+            assert r["status"] == "infeasible", (items, T, r, b)
+        else:
+            assert r["status"] == "optimal", (items, T, r, b)
+            assert round(r["total_price"] * 100) == b[0], (items, T, r, b)
             got = {i["product_id"]: i["quantity"] for i in r["items"]}
             for it in items:
                 q = got.get(it["product_id"], 0)
@@ -268,16 +353,88 @@ def test_infeasible_via_api_reports_reason(client):
     assert any(x["product_id"] == "A" and "起订量" in x["reason"] for x in j2["excluded_products"])
 
 
-def test_calculate_busy_returns_429(client, iso):
+def test_calculate_busy_returns_429_after_queue_timeout(client, iso, monkeypatch):
+    """两个计算槽位都被占用时：先排队等待；超过排队时限仍无空位 → 429（不是一来就拒）。"""
     import backend.main as main
     seed_brands()
     sem = main._CALC_SEMAPHORE
     sem._value = 0
+    monkeypatch.setattr(main, "_CALC_QUEUE_TIMEOUT", 0.05)
     try:
+        t = time.perf_counter()
         r = client.post("/api/calculate", json={"threshold": 16, "products": [P("A", 1.0)]})
-        assert r.status_code == 429
+        dt = time.perf_counter() - t
+        assert r.status_code == 429 and "繁忙" in r.json()["detail"]
+        assert dt >= 0.04  # 确实等了排队时限
     finally:
         sem._value = 2
+
+
+def test_coupon_catalog_scope_is_enforced(client):
+    """04 券的品类范围：限“贴片电容”的券只计入该品类商品；品类不符/缺品类信息的商品被排除且不计门槛。"""
+    seed_brands()
+    products = [
+        P("A", 21.0, "甲", product_type="贴片电容(MLCC)", product_type_code="1"),
+        P("B", 100.0, "甲", product_type="稳压二极管", product_type_code="9"),   # 同品牌但品类不符
+        P("C", 50.0, "甲"),                                                     # 缺少品类信息
+    ]
+    j = client.post("/api/calculate", json={"coupon_id": "cp4", "products": products}).json()
+    assert j["status"] == "optimal" and j["best_combination"] == 0
+    assert [i["product_id"] for i in j["combinations"][0]["items"]] == ["A"]
+    assert j["eligible_count"] == 1
+    ex = {x["product_id"]: x["reason"] for x in j["excluded_products"]}
+    assert "品类" in ex["B"] and "不在券适用品类" in ex["B"]
+    assert "缺少品类信息" in ex["C"]
+    assert j["coupon"]["scope"] == "brand+catalog" and j["coupon"]["catalog_names"] == "贴片电容"
+    # 只有 B（品类不符）时 → 无有效商品 → 422
+    r = client.post("/api/calculate", json={"coupon_id": "cp4", "products": [products[1]]})
+    assert r.status_code == 422
+    # 按 catalog_ids 精确匹配：product_type_code == "5" 的商品可用该券（即使名称不同）
+    j2 = client.post("/api/calculate", json={"coupon_id": "cp5", "products": [
+        P("D", 21.0, "甲", product_type="某某电容", product_type_code="5"),
+        P("E", 21.0, "甲", product_type="贴片电容(MLCC)", product_type_code="1"),
+    ]}).json()
+    assert j2["eligible_count"] == 1 and [i["product_id"] for i in j2["combinations"][0]["items"]] == ["D"]
+    # 不限制品类的券（cp1）不受影响：三种商品都计入
+    j3 = client.post("/api/calculate", json={"coupon_id": "cp1", "products": products}).json()
+    assert j3["eligible_count"] == 3 and j3["coupon"]["scope"] == "brand"
+
+
+def test_estimated_flag_reaches_response(client):
+    """05 未知库存 → 明细与顶层/组合 estimated 标记都要贯通到响应。"""
+    seed_brands()
+    # 省略 stock → 未知库存（估算）
+    j = client.post("/api/calculate", json={"threshold": 8, "products": [
+        {"product_id": "A", "price": 2.0, "brand_name": "甲"}]}).json()
+    assert j["status"] == "optimal"
+    assert j["estimated"] is True and j["approximate"] is False
+    assert j["combinations"][0]["estimated"] is True
+    assert all(it["estimated"] is True for it in j["combinations"][0]["items"])
+    # 给了库存 → 非估算
+    j2 = client.post("/api/calculate", json={"threshold": 8, "products": [P("A", 2.0, "甲", stock=100)]}).json()
+    assert j2["estimated"] is False and j2["combinations"][0]["estimated"] is False
+    assert j2["combinations"][0]["items"][0]["estimated"] is False
+
+
+def test_queue_waits_instead_of_immediate_429(iso):
+    """并发 5 个计算请求（槽位 2）→ 排队等待后全部 200，没有 429。"""
+    import httpx
+    import backend.main as main
+    seed_brands()
+    random.seed(3)
+    products = [P(f"C{i}", round(random.uniform(0.05, 2.5), 4), "甲") for i in range(60)]
+
+    main._CALC_SEMAPHORE = asyncio.Semaphore(2)  # 绑定到本用例 asyncio.run 的新事件循环
+
+    async def run():
+        transport = httpx.ASGITransport(app=main.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8000") as ac:
+            tasks = [ac.post("/api/calculate", json={"threshold": 300, "products": products}) for _ in range(5)]
+            return await asyncio.gather(*tasks)
+
+    res = asyncio.run(run())
+    assert [r.status_code for r in res] == [200] * 5, [r.status_code for r in res]
+    assert all(r.json()["status"] in ("optimal", "infeasible") for r in res)
 
 
 def test_calculate_does_not_block_event_loop(iso):
@@ -343,3 +500,73 @@ def test_sub_cent_rounding_edge(client):
     j2 = client.post("/api/calculate", json={"threshold": 1, "products": four[:3]}).json()
     assert j2["status"] == "infeasible" and j2["combinations"] == [] and j2["best_combination"] == -1
     assert j2["message"]
+
+
+# ======================= 第二轮：预算/超时路径 与 极低单价枚举 =======================
+def test_ultra_low_unit_price_jump_enumeration():
+    """步长×单价 < 1 分（同值平台段被跳过）时枚举结果仍与逐数量一致。"""
+    r = solve_combo([{"product_id": "A", "price": 0.0001, "stock": None}], 1)
+    assert r["status"] == "optimal" and r["total_price"] == 1.0
+    # 0.0001 × 9950 = 0.995 → 按分四舍五入 1.00（再少 1 件 0.9949 → 0.99 不达标）→ 最优 9950 件
+    assert _by_id(r) == {"A": 9950}
+    assert r["items"][0]["estimated"] is True and r["estimated"] is True
+    # 两件各限 5000 件：单件最多 0.50 元，必须两件合凑；各 0.495~0.50 元的区间都舍入到 0.50
+    r2 = solve_combo([{"product_id": "A", "price": 0.0001, "stock": 5000},
+                      {"product_id": "B", "price": 0.0001, "stock": 5000}], 1)
+    assert r2["status"] == "optimal" and r2["total_price"] == 1.0
+    got = _by_id(r2)
+    assert set(got) == {"A", "B"} and all(4950 <= q <= 5000 for q in got.values())
+    # 单件库存 4949 → 0.4949 → 小计 0.49 < 1.00 → 无解
+    r3 = solve_combo([{"product_id": "A", "price": 0.0001, "stock": 4949}], 1)
+    assert r3["status"] == "infeasible" and r3["proven_infeasible"] is True
+
+
+def test_random_cross_check_sub_cent_prices():
+    """极低单价（触发同值平台段跳过）+ 步长 + 库存上限 的随机交叉验证。"""
+    random.seed(4242)
+    for _ in range(20):
+        n = random.randint(1, 3)
+        items = [{"product_id": f"P{i}", "price": random.choice([0.0001, 0.0012, 0.0038, 0.0075]),
+                  "moq": random.choice([1, 1, 5]), "step": random.choice([1, 2, 7]),
+                  "stock": random.randint(1, 16)} for i in range(n)]
+        T = random.choice([0.05, 0.1, 0.33, 0.5, 1.0])
+        r = solve_combo(items, T)
+        b = _brute(items, T)
+        if b is None:
+            assert r["status"] == "infeasible", (items, T, r)
+        else:
+            assert r["status"] == "optimal", (items, T, r, b)
+            assert round(r["total_price"] * 100) == b[0], (items, T, r, b)
+
+
+def test_timeout_midway_reconstructs_from_partial_snapshots(monkeypatch):
+    """预算在 DP 中途耗尽（只处理了前几个商品）：回溯只能看已并入位集的商品，不能越界。"""
+    import backend.calculator as calc_mod
+
+    class Clock:
+        def __init__(self):
+            self.t = 0.0
+
+        def __call__(self):
+            self.t += 0.3
+            return self.t
+
+    items = [{"product_id": f"P{i}", "price": 1.0, "stock": 10} for i in range(30)]
+    monkeypatch.setattr(calc_mod.time, "perf_counter", Clock())
+    r = solve_combo(items, 15, budget_s=0.7)
+    assert r["status"] == "timeout" and r["approximate"] is True
+    assert r["items"], r
+    assert {it["product_id"] for it in r["items"]} <= {"P0", "P1"}
+    assert round(r["total_price"] * 100) == 1500
+
+
+def test_budget_exhausted_during_option_enumeration_is_bounded():
+    """极低单价 + 高门槛 + 多商品：枚举阶段就会耗尽预算 → 必须尽快以 timeout 返回，而不是跑满全部枚举。"""
+    items = [{"product_id": f"P{i}", "price": 0.01, "stock": None} for i in range(150)]
+    t = time.perf_counter()
+    r = solve_combo(items, 500, budget_s=0.05)
+    dt = time.perf_counter() - t
+    assert r["status"] == "timeout" and r["approximate"] is True and r["estimated"] is True
+    assert r["proven_infeasible"] is False
+    assert r["items"] and r["total_price"] >= 500.0
+    assert dt < 1.0, dt

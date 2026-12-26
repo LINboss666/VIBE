@@ -40,7 +40,9 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
     } catch {
       /* 非 JSON 响应，忽略 */
     }
-    throw new Error(detail || `请求失败(${res.status})`);
+    const err = new Error(detail || `请求失败(${res.status})`) as Error & { status?: number };
+    err.status = res.status; // 供上层区分 429（计算繁忙可重试）/ 404 / 422 等
+    throw err;
   }
   return res.json();
 }

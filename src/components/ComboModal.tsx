@@ -86,6 +86,12 @@ export default function ComboModal({ items, info, onClose }: Props) {
               含估算项：存在库存未知的商品或使用了近似解，实际金额请以下单结算页为准。
             </p>
           )}
+          {(info.notes || []).map((n, i) => (
+            <p key={i} className="text-[11px] text-amber-400/90 flex items-start gap-1">
+              <AlertTriangle className="w-3 h-3 shrink-0 mt-0.5" />
+              <span>{n}</span>
+            </p>
+          ))}
         </div>
 
         {/* Items */}
@@ -119,6 +125,14 @@ export default function ComboModal({ items, info, onClose }: Props) {
                     </td>
                     <td className="py-2.5 px-3 text-center">
                       <span className="text-sm text-ink/60 font-mono">x{item.quantity}</span>
+                      {item.estimated && (
+                        <span
+                          title="该商品库存未知，数量/金额为估算值"
+                          className="ml-1 inline-block align-middle px-1 py-[1px] rounded bg-amber-500/15 border border-amber-500/25 text-[9px] text-amber-400"
+                        >
+                          估
+                        </span>
+                      )}
                     </td>
                     <td className="py-2.5 px-3 text-right">
                       <span className="text-sm text-orange-400 font-mono">¥{item.subtotal.toFixed(2)}</span>
