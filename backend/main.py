@@ -441,6 +441,25 @@ async def _fetch_and_enhance_brand_products(brand_name: str) -> list[dict]:
     return products
 
 
+async def _resolve_brand(brand_id: str) -> dict | None:
+    """按 brand_id 解析品牌记录；内存里没有品牌列表时先取一次（服务刚启动或 30 分钟 TTL 过期）。
+
+    找不到返回 None（调用方回 404）。绝不能把 brand_id（如 lcsc_164）直接当关键词去搜索——
+    那样会爬回一堆无关商品、全部被品牌归属过滤掉，最后 503。
+    """
+    brands_data = cache.get("brands")
+    if not brands_data:
+        try:
+            brands_data = await get_brands()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("品牌列表不可用，无法解析 brand_id=%s: %s", brand_id, str(e)[:120])
+            raise HTTPException(status_code=503, detail="品牌列表暂不可用，无法解析品牌，请稍后重试") from None
+    for b in brands_data.get("brands", []):
+        if b.get("brand_id") == brand_id:
+            return b
+    return None
+
+
 @app.get("/api/brands/{brand_id}/products")
 async def get_products(
     brand_id: str,
@@ -465,14 +484,11 @@ async def get_products(
                 page, page_size, q, type, cached.get("last_updated", ""),
             )
 
-        # 先获取品牌信息
-        brand_name = brand_id
-        brands_data = cache.get("brands")
-        if brands_data:
-            for b in brands_data.get("brands", []):
-                if b["brand_id"] == brand_id:
-                    brand_name = b["brand_name"]
-                    break
+        # 先获取品牌信息（内存里没有品牌列表时会自动拉取一次；未知 brand_id 直接 404）
+        brand = await _resolve_brand(brand_id)
+        if not brand:
+            raise HTTPException(status_code=404, detail=f"未知品牌 ID：{brand_id}")
+        brand_name = brand["brand_name"]
         logger.info("商品列表请求: brand_id=%s brand_name='%s'", brand_id, brand_name)
 
         try:
@@ -741,14 +757,8 @@ async def get_brand_detail(brand_id: str):
         logger.debug("品牌详情命中缓存: %s (%s)", brand_id, cached.get("last_updated"))
         return cached
 
-    # 品牌基础信息
-    brand = None
-    brands_data = cache.get("brands")
-    if brands_data:
-        for b in brands_data.get("brands", []):
-            if b["brand_id"] == brand_id:
-                brand = b
-                break
+    # 品牌基础信息（内存里没有品牌列表时会自动拉取一次）
+    brand = await _resolve_brand(brand_id)
     if not brand:
         raise HTTPException(status_code=404, detail="Brand not found")
 
