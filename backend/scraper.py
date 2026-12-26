@@ -6,9 +6,13 @@ import re
 import time
 from urllib.parse import quote
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
-from backend.cookies import load_cookies
+from backend.cookies import load_cookies, has_login_cookies
 
 logger = logging.getLogger(__name__)
+
+
+class LoginRequiredError(Exception):
+    """立创商品搜索/详情页要求登录（未登录会被重定向到登录页），需获取有效 Cookie 后重试。"""
 
 
 # 搜索被反爬重定向到登录页时，弹浏览器引导登录（节流，避免挑货等批量流程反复弹窗）
@@ -33,6 +37,12 @@ def _maybe_open_login_page(url: str) -> None:
         logger.info("搜索被重定向到登录页，已在浏览器打开登录页: %s", url)
     except Exception as e:  # noqa: BLE001
         logger.warning("打开登录页失败: %s", e)
+
+
+def _is_login_redirect(url: str) -> bool:
+    """判断 URL 是否为立创登录重定向（passport.jlc.com/login 等）。"""
+    u = (url or "").lower()
+    return "passport" in u and "login" in u
 
 
 LCSC_HUODONG_URL = "https://www.szlcsc.com/huodong.html"
@@ -92,12 +102,38 @@ class LCSCScraper:
         self._browser: Browser | None = None
         self._playwright = None
         # 加载已导出的 Chrome 登录态（cookies.json），存在则注入爬虫会话
+        self._cookie_file = cookie_file
         self._storage_state = load_cookies(cookie_file)
+        self._has_login = False
         if self._storage_state:
             n = len(self._storage_state.get("cookies", []))
-            logger.info("已加载登录态 Cookie（%d 个）", n)
+            self._has_login = has_login_cookies(self._storage_state.get("cookies", []))
+            logger.info("已加载登录态 Cookie（%d 个，登录票据 %s）", n,
+                        "有效" if self._has_login else "缺失")
         else:
             logger.warning("未找到 cookies.json，将使用无登录态抓取（可能触发需登录/验证码）")
+        if not self._has_login:
+            logger.warning("当前未登录立创（缺少 tgc 登录票据）：商品搜索/详情页要求登录，商品数据将无法抓取")
+
+    def reload_cookies(self, cookie_file: str | None = None) -> bool:
+        """重新加载 cookies.json（「获取 Cookie」成功后调用，使新登录态即时生效）。
+
+        模块级单例 scraper 在进程启动时只加载一次 Cookie；用户重新「获取 Cookie」后
+        必须刷新，否则仍沿用旧的无登录态，导致商品仍无法抓取。返回是否检测到有效登录票据。
+        """
+        self._storage_state = load_cookies(cookie_file or self._cookie_file)
+        if self._storage_state:
+            self._has_login = has_login_cookies(self._storage_state.get("cookies", []))
+        else:
+            self._has_login = False
+        logger.info("已刷新登录态：%s（登录票据 %s）",
+                    "找到 cookies.json" if self._storage_state else "无 cookies.json",
+                    "有效" if self._has_login else "缺失")
+        return self._has_login
+
+    def has_valid_login(self) -> bool:
+        """当前是否持有有效的立创登录票据（tgc）。"""
+        return self._has_login
 
     async def _ensure_browser(self) -> Browser:
         if self._browser is None or not self._browser.is_connected():
@@ -503,6 +539,13 @@ class LCSCScraper:
     async def fetch_products_by_brand(self, brand_name: str) -> list[dict]:
         """获取某品牌下的商品列表（搜索 JSON API + 自动分页遍历 + 品牌归属校验）"""
         logger.info("开始爬取品牌商品: %s", brand_name)
+        # 快速预检：立创商品搜索现已要求登录（未登录搜索页会被重定向到登录页），
+        # 缺登录票据时直接给出明确错误，避免无谓启动浏览器/导航后仍返回 0 件
+        if not self._has_login:
+            raise LoginRequiredError(
+                f"抓取品牌商品「{brand_name}」需要登录立创商城：当前未检测到有效登录票据（tgc）。"
+                "请先在浏览器登录 www.szlcsc.com，再到应用「Cookie 面板」点击「获取 Cookie」后重试。"
+            )
         browser = await self._ensure_browser()
         if self._storage_state:
             context = await browser.new_context(storage_state=self._storage_state)
@@ -570,6 +613,10 @@ class LCSCScraper:
 
     async def fetch_brand_metrics(self, brand_name: str, page_size: int = 30) -> dict:
         """轻量采样品牌第 1 页商品，聚合分析指标（用于品牌推荐评分，避免全量抓取）"""
+        if not self._has_login:
+            logger.warning("品牌指标采样需登录（跳过）: %s", brand_name)
+            return {"sample_count": 0, "total_stock": 0, "max_stock": 0,
+                    "recent_sales": 0, "type_count": 0, "datasheet_ratio": 0, "avg_price": 0}
         browser = await self._ensure_browser()
         if self._storage_state:
             context = await browser.new_context(storage_state=self._storage_state)
@@ -578,7 +625,11 @@ class LCSCScraper:
         context.set_default_timeout(15000)
         try:
             # 调整临时页大小（分页遍历按 countPage，采样只需第 1 页）
-            products, _ = await self._fetch_products_api(context, brand_name, 1, page_size)
+            try:
+                products, _ = await self._fetch_products_api(context, brand_name, 1, page_size)
+            except LoginRequiredError:
+                logger.warning("品牌指标采样需登录（跳过）: %s", brand_name)
+                products = []
             total_stock = 0
             recent_sales = 0
             types: set = set()
@@ -610,6 +661,9 @@ class LCSCScraper:
 
     async def fetch_brand_types(self, brand_name: str) -> list[dict]:
         """采样品牌第 1 页商品，统计商品类型分布（top5，用于左侧品牌栏类型标签）"""
+        if not self._has_login:
+            logger.warning("品牌类型采样需登录（跳过）: %s", brand_name)
+            return []
         browser = await self._ensure_browser()
         if self._storage_state:
             context = await browser.new_context(storage_state=self._storage_state)
@@ -619,7 +673,11 @@ class LCSCScraper:
         try:
             # 请求频率控制：相邻两次搜索 API 请求的最小间隔
             await asyncio.sleep(REQUEST_DELAY_SECONDS)
-            products, _ = await self._fetch_products_api(context, brand_name, 1, 30)
+            try:
+                products, _ = await self._fetch_products_api(context, brand_name, 1, 30)
+            except LoginRequiredError:
+                logger.warning("品牌类型采样需登录（跳过）: %s", brand_name)
+                products = []
             counts: dict[str, int] = {}
             for p in products:
                 t = p.get("product_type")
@@ -668,10 +726,16 @@ class LCSCScraper:
                         break
                     await asyncio.sleep(1)
                 if not next_data_text or "productRecordList" not in next_data_text:
+                    final_url = page.url or ""
+                    if _is_login_redirect(final_url):
+                        # 搜索页被重定向到登录页：立创商品搜索现已要求登录
+                        _maybe_open_login_page(final_url)
+                        raise LoginRequiredError(
+                            f"立创商品搜索要求登录（keyword='{brand_name}' 被重定向到登录页）。"
+                            "请先在浏览器登录 www.szlcsc.com，再到「Cookie 面板」点击「获取 Cookie」后重试。"
+                        )
                     logger.warning("搜索页未返回商品数据（可能被反爬挑战）: keyword='%s' url=%s",
-                                   brand_name, page.url)
-                    # 被重定向到登录页（passport.jlc.com/login）时，弹浏览器引导登录
-                    _maybe_open_login_page(page.url or "")
+                                   brand_name, final_url)
                     return [], 1
                 data = json.loads(next_data_text)
                 search_result = (
@@ -735,6 +799,9 @@ class LCSCScraper:
             count_page = sr.get("countPage") or 1
             logger.debug("搜索API数据: 本页%d条 总页数%d", len(records), count_page)
             return [self._product_from_record(rec, brand_name) for rec in records], count_page
+        except LoginRequiredError:
+            # 登录要求是明确的业务信号，必须向上传播，不能被下面的兜底 except 吞掉
+            raise
         except Exception as e:
             logger.warning("搜索页请求/解析失败: %s (keyword='%s' page=%d)", e, brand_name, page_num)
             return [], 1
@@ -1099,17 +1166,16 @@ class LCSCScraper:
         self,
         products: list[dict],
         concurrency: int = 6,
-        max_per_brand: int = 300,
         cooldown: float = 3.0,
     ) -> tuple[int, int]:
         """对"存疑商品"访问详情页提取真实 MOQ 并就地写回（挑货与实时品牌爬取共用）
 
-        存疑判定见 is_moq_suspect；单品牌单次上限 max_per_brand 件，防止大品牌
-        耗尽会话预算/拖长耗时。cooldown 为搜索爬取结束后、发起详情页请求前的
-        冷却秒数（与挑货流程一致：刚打完搜索接口立即连打详情页易触发 WAF 挑战；
-        修复拦截误判后实测无需长冷却，默认 3s 足够让速率回落）。
-        详情页提取失败的商品静默保留搜索值（MOQ 不劣化，仅少修正），WAF/网络
-        异常由调用方决定是否降级。
+        存疑判定见 is_moq_suspect；本函数处理该品牌**全部**存疑商品（不再设单品牌
+        件数上限，避免大品牌只取前 300 件导致其余商品起订量缺失）。站点 WAF 按累计
+        请求量收紧，由 fetch_detail_moqs 内置的全局限速 + 提前止损兜底。cooldown 为
+        搜索爬取结束后、发起详情页请求前的冷却秒数（与挑货流程一致：刚打完搜索接口
+        立即连打详情页易触发 WAF 挑战；修复拦截误判后实测无需长冷却，默认 3s 足够）。
+        详情页提取失败的商品静默保留搜索值（MOQ 不劣化，仅少修正）。
 
         返回 (enhanced, blocked)：enhanced 为成功修正件数；blocked 为被反爬拦截件数。
         """
@@ -1119,7 +1185,6 @@ class LCSCScraper:
                 nid = str(p.get("numeric_id") or "")
                 if nid and nid not in ids:
                     ids.append(nid)
-        ids = ids[:max_per_brand]
         if not ids:
             return 0, 0
         if cooldown > 0:

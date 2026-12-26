@@ -128,10 +128,36 @@ async def _export_via_profile(user_data_dir: str | None, channel: str = "chrome"
         context = await pw.chromium.launch_persistent_context(
             user_data_dir=data_dir,
             channel=channel,
-            headless=True,
+            headless=False,
             args=["--no-sandbox", "--disable-blink-features=AutomationControlled"],
         )
         await asyncio.sleep(1.5)  # 等待会话数据就绪
+        # 访问立创页面以加载 localStorage（风控 SDK 生成的密钥对 publicKey/privateKey/
+        # rsLog）：商品搜索依赖它，仅导出 Cookie 会被重定向到登录页。
+        # 注意：必须用有头（headless=False）真实 Chrome——headless 模式下风控 SDK
+        # 偶发不真正通过，会导出"失败态" localStorage 导致爬虫仍被重定向。
+        page = context.pages[0] if context.pages else await context.new_page()
+        try:
+            # 先访问主站建立风控状态，再访问带关键词搜索页触发 so.szlcsc.com 风控 SDK
+            await page.goto("https://www.szlcsc.com/", wait_until="domcontentloaded", timeout=20000)
+            await asyncio.sleep(2.0)
+            await page.goto("https://so.szlcsc.com/global.html?k=%E7%94%B5%E9%98%9B", wait_until="domcontentloaded", timeout=20000)
+            # domcontentloaded 早于风控 SDK 写入 localStorage，轮询等搜索结果真正渲染
+            # （SDK 生成密钥对后会带 ft_rid 重载），确保捕获的是"通过态"
+            for _ in range(12):
+                await asyncio.sleep(1)
+                try:
+                    nd = await page.evaluate(
+                        "() => document.getElementById('__NEXT_DATA__')?.textContent || ''"
+                    )
+                except Exception:  # noqa: BLE001
+                    nd = ""
+                if "productRecordList" in nd:
+                    break
+                if "passport" in page.url:
+                    break
+        except Exception as e:  # noqa: BLE001  网络受限也继续，Cookie 仍可导出
+            logger.debug("导出时访问立创页面受限（忽略，继续捕获 Cookie）: %s", e)
         state = await context.storage_state()
         await context.close()
         return state

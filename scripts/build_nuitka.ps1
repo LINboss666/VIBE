@@ -1,4 +1,4 @@
-# 用 Nuitka 编译打包为独立 exe（替代 PyInstaller，增强反编译难度）
+﻿# 用 Nuitka 编译打包为独立 exe（替代 PyInstaller，增强反编译难度）
 # 用法：powershell -ExecutionPolicy Bypass -File scripts/build_nuitka.ps1
 # 可选加壳：加 -WithVMP 后对 exe 额外执行 VMProtect 保护
 #   powershell -ExecutionPolicy Bypass -File scripts/build_nuitka.ps1 -WithVMP -VMProtectConPath "D:\VMProtect\VMProtect_Con.exe"

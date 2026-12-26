@@ -15,7 +15,7 @@ from pydantic import BaseModel
 import backend.logger  # noqa: F401  初始化日志配置（控制台 + 文件）
 from backend.cache import cache
 from backend.paths import DATA_DIR, DIST_DIR
-from backend.scraper import scraper
+from backend.scraper import scraper, LoginRequiredError
 import backend.cookies
 import backend.pick
 import backend.search
@@ -364,6 +364,9 @@ async def get_products(
                     products, brand_id, brand_name, page, page_size, q, type, now_cst(),
                 )
             logger.warning("商品列表爬取返回空: brand='%s'", brand_name)
+        except LoginRequiredError as e:
+            logger.warning("商品列表需登录: brand='%s': %s", brand_name, e)
+            raise HTTPException(status_code=401, detail=str(e))
         except Exception as e:
             logger.error("商品列表爬取异常: brand='%s': %s", brand_name, e, exc_info=True)
 
@@ -458,6 +461,9 @@ async def get_brand_detail(brand_id: str):
                     cache.set(products_key, products_data, ttl=PRODUCTS_TTL)
                 else:
                     logger.warning("品牌详情-商品爬取返回空: brand='%s'", brand["brand_name"])
+            except LoginRequiredError as e:
+                logger.warning("品牌详情-商品需登录: brand='%s': %s", brand["brand_name"], e)
+                raise HTTPException(status_code=401, detail=str(e))
             except Exception as e:
                 logger.error("品牌详情-商品抓取异常: %s", e, exc_info=True)
     # 爬取失败且无缓存时返回明确错误，不展示任何占位/虚构商品
@@ -745,6 +751,8 @@ async def start_cookie_acquire():
         path, count = backend.cookies.acquire_latest_cookies(
             progress=progress, verbose=False
         )
+        # 立即刷新全局爬虫实例的登录态，使新获取的 Cookie 无需重启后端即可生效
+        scraper.reload_cookies()
         progress("正在探测详情页登录态（检查是否被站点反爬拦截）...")
         try:
             probe = asyncio.run(backend.cookies.probe_detail_auth())

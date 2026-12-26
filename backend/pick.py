@@ -65,9 +65,6 @@ MOQ_BLOCKED_COOLDOWN = 30
 # 会话不再发起详情页请求（品牌照常爬取缓存，仅 MOQ 缺省），剩余存疑商品留待
 # 下次运行（后端重启即新会话）继续补齐
 MOQ_SESSION_BUDGET = 5000
-# 单品牌单次运行最多请求的详情页数：大品牌（上千存疑商品）单次只取前 N 件增强，
-# 未取到的下次运行继续，避免单品牌耗尽会话预算、拖长整轮爬取
-MOQ_MAX_PER_BRAND = 300
 
 # 会话级已请求详情页计数（进程内累计，后端重启清零）
 _MOQ_REQUESTS = 0
@@ -303,8 +300,8 @@ async def _enhance_brand_moq(
         logger.info("详情页MOQ会话预算已耗尽（%d/%d），本会话跳过增强",
                     _MOQ_REQUESTS, MOQ_SESSION_BUDGET)
         return 0, 0
-    # 单品牌单次上限：大品牌只取前 N 件，避免耗尽会话预算/拖长整轮爬取
-    ids = [str(p.get("numeric_id") or "") for p in suspect][:MOQ_MAX_PER_BRAND]
+    # 处理该品牌全部存疑商品（不再设单品牌件数上限）；会话级预算仍在上面检查
+    ids = [str(p.get("numeric_id") or "") for p in suspect]
     # 搜索 API 刚结束立即连打详情页最易触发 WAF 按请求量挑战，先冷却再启动
     await asyncio.sleep(MOQ_ENHANCE_DELAY)
     moq_map, blocked = await task_scraper.fetch_detail_moqs(
