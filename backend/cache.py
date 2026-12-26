@@ -21,6 +21,10 @@ class CacheManager:
         expire_at = time.time() + (ttl if ttl is not None else self._ttl)
         self._cache[key] = (value, expire_at)
 
+    def delete(self, key: str) -> None:
+        """删除单个 key（写路径更新了底层数据后，用它让旧缓存立刻失效）。"""
+        self._cache.pop(key, None)
+
     def clear(self) -> None:
         self._cache.clear()
 

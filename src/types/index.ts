@@ -86,6 +86,8 @@ export interface PriceTier {
 
 export interface Product {
   product_id: string;
+  /** 立创站内数字 ID（详情页 MOQ 抓取用，可选） */
+  numeric_id?: string;
   product_name: string;
   brand_name: string;
   price: number;
@@ -131,6 +133,41 @@ export interface ProductsResponse {
   total_pages: number;
   /** 类型分布（基于全量商品，供筛选栏显示计数） */
   type_counts: [string, number][];
+  /** 是否来自缓存（true=内存/挑货缓存；false=本次实时爬取或更新商品） */
+  from_cache?: boolean;
+  /** 数据来源：memory | pick | live | refresh */
+  source?: string;
+  /** 缓存写入时间（unix 秒） */
+  cached_at?: number | null;
+  /** 挑货缓存有效期（天） */
+  cache_days?: number;
+  count?: number;
+  /** 仅「更新商品」接口返回：与旧缓存对比摘要 */
+  refresh?: RefreshProductsSummary;
+}
+
+export interface RefreshProductsSummary {
+  old_total: number;
+  new_total: number;
+  added_count: number;
+  removed_count: number;
+  added: string[];
+  removed: string[];
+  /** 仅对新增商品做详情页 MOQ 增强的修正件数 */
+  enhanced_count: number;
+  blocked: number;
+  elapsed_ms: number;
+}
+
+/** 点开商品详情时单独爬该商品详情的结果（真实起订量） */
+export interface ProductDetailRefresh {
+  product_id: string;
+  brand_id: string;
+  brand_name: string;
+  before: number;
+  moq: number;
+  changed: boolean;
+  blocked: number;
 }
 
 export interface ComboItem {

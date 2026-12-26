@@ -202,28 +202,6 @@ def test_brand_analysis_aborts_early_when_login_required(monkeypatch):
     assert stub.calls == ba.LOGIN_ABORT_STREAK  # 只采了 3 个品牌就停
 
 
-def test_brand_types_sampling_aborts_early_on_login_required(client, iso, monkeypatch):
-    import asyncio
-
-    import backend.main as main
-    from backend.cache import cache
-
-    brands = [{"brand_id": f"lcsc_{i}", "brand_name": f"B{i}"} for i in range(12)]
-    cache.set("brands", {"brands": brands, "last_updated": "x"}, ttl=1800)
-    calls = {"n": 0}
-
-    async def fake_types(name):
-        calls["n"] += 1
-        main.scraper._login_required_streak = calls["n"]
-        return []
-
-    monkeypatch.setattr(main.scraper, "fetch_brand_types", fake_types)
-    monkeypatch.setattr(main.scraper, "_login_required_streak", 0, raising=False)
-    out = asyncio.run(main._build_brand_types())
-    assert calls["n"] == main._BRAND_SAMPLE_LOGIN_ABORT_STREAK
-    assert out["ready"] is True and len(out["brands"]) == 0
-
-
 def test_scraper_counts_consecutive_login_required(monkeypatch):
     """scraper 维护连续「被重定向到登录页」计数：登录重定向 +1，成功采样归零。"""
     import asyncio

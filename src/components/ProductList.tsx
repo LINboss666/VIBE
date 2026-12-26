@@ -8,16 +8,15 @@ import {
   Search,
   X,
   Database,
+  RefreshCw,
 } from "lucide-react";
 import { useAppStore } from "@/store/useAppStore";
-import { fetchProducts, fetchPickBrandProducts } from "@/lib/api";
+import { fetchProducts, refreshBrandProducts } from "@/lib/api";
 import ProductRow from "@/components/ProductRow";
 import Pagination from "@/components/Pagination";
 
 // 每页固定展示商品数（与后端 DEFAULT_PAGE_SIZE 一致）
 const PAGE_SIZE = 50;
-// 挑货缓存有效期兜底值（秒）：接口未返回 cache_days 时按 24 小时判断
-const PICK_CACHE_TTL = 24 * 3600;
 // 搜索输入防抖延迟（毫秒），避免每次按键都触发后端请求
 const SEARCH_DEBOUNCE_MS = 300;
 
@@ -39,6 +38,12 @@ export default function ProductList() {
   const [searchQuery, setSearchQuery] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const [fromCache, setFromCache] = useState(false);
+  // 当前数据来源（memory / pick / live / refresh）与缓存时间
+  const [cacheInfo, setCacheInfo] = useState<{ source?: string; cached_at?: number | null; cache_days?: number } | null>(null);
+  // 「更新商品」状态
+  const [refreshLoading, setRefreshLoading] = useState(false);
+  const [refreshMsg, setRefreshMsg] = useState<string | null>(null);
+  const [refreshErr, setRefreshErr] = useState<string | null>(null);
   // 分页状态
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
@@ -81,33 +86,16 @@ export default function ProductList() {
       if (initial) setProductsLoading(true);
       else setPageLoading(true);
       try {
-        // 1) 优先挑货缓存：命中且在配置的有效期内（默认 24h）→ 即时加载（无需等待实时爬取）
-        let handled = false;
-        try {
-          const cached = await fetchPickBrandProducts(brandId, params);
-          const ttl = (cached.cache_days ?? PICK_CACHE_TTL / 86400) * 86400;
-          const fresh = Date.now() / 1000 - cached.cached_at < ttl;
-          if (fresh && cached.total > 0) {
-            if (seq !== reqSeq.current) return;
-            setProducts(cached.products);
-            setTotal(cached.total);
-            setTotalPages(cached.total_pages || 1);
-            setTypeCounts(cached.type_counts || []);
-            setFromCache(true);
-            handled = true;
-          }
-        } catch {
-          // 缓存未命中（404）或过期 → 回退实时爬取
-        }
-        if (handled) return;
-        // 2) 回退：实时爬取商品（分页按需）
+        // 后端 /api/brands/{id}/products 已是「缓存优先」：内存缓存 → 挑货缓存 → 都没有才单独爬这一个品牌。
+        // 前端不再自己判 TTL：有缓存就先用缓存（顶部会标明缓存时间/是否过期，可点「更新商品」刷新）。
         const data = await fetchProducts(brandId, params);
         if (seq !== reqSeq.current) return;
         setProducts(data.products);
         setTotal(data.total);
         setTotalPages(data.total_pages || 1);
         setTypeCounts(data.type_counts || []);
-        setFromCache(false);
+        setFromCache(data.from_cache === true);
+        setCacheInfo({ source: data.source, cached_at: data.cached_at, cache_days: data.cache_days });
       } catch (err) {
         if (seq !== reqSeq.current) return;
         setProducts([]);
@@ -130,6 +118,9 @@ export default function ProductList() {
     setSearchQuery("");
     setDebouncedQuery("");
     setFromCache(false);
+    setCacheInfo(null);
+    setRefreshMsg(null);
+    setRefreshErr(null);
     setTotal(0);
     setTotalPages(1);
     setTypeCounts([]);
@@ -160,7 +151,46 @@ export default function ProductList() {
     loadPage(selectedBrandId, p, { q: debouncedQuery, type: typeFilter });
   };
 
+  /**
+   * 「更新商品」：重爬本品牌商品列表并与旧缓存对比。
+   * 后端只对「新增商品」做详情页 MOQ 增强（已有商品不重复增强，保留此前修正过的 MOQ）。
+   */
+  const handleRefresh = async () => {
+    if (!selectedBrandId || refreshLoading) return;
+    setRefreshLoading(true);
+    setRefreshMsg(null);
+    setRefreshErr(null);
+    try {
+      const data = await refreshBrandProducts(selectedBrandId, { page: 1, page_size: PAGE_SIZE });
+      reqSeq.current += 1; // 丢弃进行中的旧请求
+      setPage(1);
+      setTypeFilter(null);
+      setSearchQuery("");
+      setDebouncedQuery("");
+      setProducts(data.products);
+      setTotal(data.total);
+      setTotalPages(data.total_pages || 1);
+      setTypeCounts(data.type_counts || []);
+      setFromCache(false);
+      setCacheInfo({ source: data.source, cached_at: data.cached_at, cache_days: data.cache_days });
+      const rf = data.refresh;
+      let msg = `更新完成：共 ${rf.new_total} 件（原 ${rf.old_total} 件），新增 ${rf.added_count} 件、消失 ${rf.removed_count} 件`;
+      if (rf.added_count > 0) msg += `，新增商品 MOQ 增强 ${rf.enhanced_count} 件`;
+      msg += `，耗时 ${(rf.elapsed_ms / 1000).toFixed(1)}s`;
+      setRefreshMsg(msg);
+    } catch (err) {
+      setRefreshErr(err instanceof Error ? err.message : "更新商品失败，请稍后重试");
+    } finally {
+      setRefreshLoading(false);
+    }
+  };
+
   const searching = searchQuery.trim().length > 0;
+  // 缓存年龄（天）与是否超过有效期：只用于提示，不阻止先用缓存
+  const cacheAgeDays =
+    cacheInfo?.cached_at != null ? (Date.now() / 1000 - cacheInfo.cached_at) / 86400 : null;
+  const cacheStale =
+    cacheAgeDays !== null && cacheInfo?.cache_days != null && cacheAgeDays > cacheInfo.cache_days;
 
   if (!selectedBrandId) {
     return (
@@ -202,13 +232,26 @@ export default function ProductList() {
 
   return (
     <div>
-      <div className="flex items-center justify-between mb-4 px-1">
-        <div>
-          <h2 className="text-base font-semibold text-ink flex items-center gap-2">
+      <div className="flex items-start justify-between gap-3 mb-4 px-1">
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold text-ink flex items-center gap-2 flex-wrap">
             {brand?.brand_name}
             {fromCache && (
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/25 text-[10px] text-emerald-400">
                 <Database className="w-3 h-3" /> 本地缓存
+              </span>
+            )}
+            {fromCache && cacheAgeDays !== null && (
+              <span
+                className={`text-[10px] font-normal ${
+                  cacheStale ? "text-amber-400/80" : "text-ink/35"
+                }`}
+              >
+                {cacheStale
+                  ? `已过期 ${cacheAgeDays.toFixed(1)} 天（仍先用缓存，可点更新商品）`
+                  : cacheAgeDays < 1
+                    ? "今天更新过"
+                    : `${cacheAgeDays.toFixed(1)} 天前更新`}
               </span>
             )}
           </h2>
@@ -220,7 +263,27 @@ export default function ProductList() {
               : "暂无商品数据"}
           </p>
         </div>
+        <button
+          onClick={handleRefresh}
+          disabled={refreshLoading}
+          title="重新爬取该品牌商品列表：对比新增/消失，已有商品不做 MOQ 增强，只对新增商品增强 MOQ"
+          className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-surface/[0.05] border border-line/10 text-ink/70 hover:text-ink hover:border-orange-500/40 hover:bg-orange-500/10 text-xs transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${refreshLoading ? "animate-spin text-orange-400" : ""}`} />
+          {refreshLoading ? "正在更新商品..." : "更新商品"}
+        </button>
       </div>
+
+      {refreshMsg && (
+        <div className="mb-3 px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-300">
+          {refreshMsg}
+        </div>
+      )}
+      {refreshErr && (
+        <div className="mb-3 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/25 text-xs text-red-400">
+          更新商品失败：{refreshErr}
+        </div>
+      )}
 
       {/* 品牌内商品搜索：支持型号 / 关键词 / C编号，防抖后按需请求 */}
       <div className="mb-4">

@@ -62,11 +62,14 @@ LCSC_HUODONG_URL = "https://www.szlcsc.com/huodong.html"
 LCSC_SEARCH_URL = "https://so.szlcsc.com/global.html?k={}"
 LCSC_SEARCH_API_URL = "https://so.szlcsc.com/query/product"
 LCSC_PRODUCT_URL = "https://item.szlcsc.com/{}.html"
-# 商品搜索最多抓取的页数上限（页数由搜索 API 的 countPage 自动识别，此值为安全上限；
-# 每页约 30 件，覆盖单品牌 2000 件上限并留余量）
+# 商品搜索最多抓取的页数上限（页数由搜索 API 的 countPage 自动识别，此值为安全上限）
 MAX_SEARCH_PAGES = 100
-# 单品牌返回商品数量上限（防止响应过大；全量按 countPage 遍历）
-MAX_PRODUCTS_PER_BRAND = 2000
+# 站点搜索接口对「单次查询」的封顶：countPage 最多 50 页 × 30 件 = 1500 件（实测第 51 页返回 result=null）。
+# 命中封顶时按 SSR 的 catalogGroup（各分类真实计数）用 catalogIdFilter 拆分查询、合并去重，才能拿到 1500 以上的全部商品。
+MAX_FLAT_QUERY_PAGES = 50
+# 分类拆分模式下的总页数安全上限（约 15000 件）与单品牌商品上限
+MAX_SPLIT_TOTAL_PAGES = 500
+MAX_PRODUCTS_PER_BRAND = 6000
 # 请求频率控制：相邻两次搜索 API 请求的最小间隔（秒），避免对目标站点造成压力
 # （实测全程无 429/限流，0.15s 间隔配合 30 件/页已足够礼貌）
 REQUEST_DELAY_SECONDS = 0.15
@@ -189,6 +192,8 @@ class LCSCScraper:
         # 上游的全量采样循环（品牌推荐分析、品牌类型分布）据此提前终止，避免登录态失效时
         # 每个品牌白等一次重定向（355 个品牌 × ~11s ≈ 1 小时）还持续打站点。
         self._login_required_streak = 0
+        # 最近一次第 1 页 SSR 解析出的搜索元信息（count_page / total_count / page_size / catalog_group）
+        self._last_search_meta: dict | None = None
         if self._storage_state:
             n = len(self._storage_state.get("cookies", []))
             self._has_login = has_login_cookies(self._storage_state.get("cookies", []))
@@ -655,7 +660,12 @@ class LCSCScraper:
             pass
 
     async def fetch_products_by_brand(self, brand_name: str) -> list[dict]:
-        """获取某品牌下的商品列表（搜索 JSON API + 自动分页遍历 + 品牌归属校验）"""
+        """获取某品牌下的商品列表（搜索 JSON API + 自动分页遍历 + 品牌归属校验）。
+
+        站点搜索接口对「单次查询」封顶 50 页 × 30 件 = 1500 件（第 51 页返回 result=null）。
+        命中封顶时 SSR 的 catalogGroup 会给出各分类的真实计数（合计通常远超 1500）——
+        按分类（catalogIdFilter）拆分查询再合并去重，才能拿到该品牌的全部商品。
+        """
         logger.info("开始爬取品牌商品: %s", brand_name)
         # 快速预检：立创商品搜索现已要求登录（未登录搜索页会被重定向到登录页），
         # 缺登录票据时直接给出明确错误，避免无谓启动浏览器/导航后仍返回 0 件
@@ -673,36 +683,82 @@ class LCSCScraper:
 
         try:
             products: list[dict] = []
-            page_num = 1
-            count_page = 1
             filtered_out = 0
+            pages_fetched = 0
+            count_page = 1
+            split_categories: list[tuple[str, int]] = []
+
+            def _collect(page_products: list[dict]) -> None:
+                nonlocal filtered_out
+                for p in page_products:
+                    bname = p.get("brand_name") or ""
+                    if bname and brand_name and brand_name not in bname:
+                        filtered_out += 1
+                        logger.debug("品牌归属不匹配，剔除: 目标='%s' 实际='%s' 商品=%s",
+                                     brand_name, bname, p.get("product_id"))
+                        continue
+                    products.append(p)
 
             # 复用同一页面：第 1 页导航一次，后续页用页面内 fetch（避免 WAF 按导航次数限流）
             page = await context.new_page()
             try:
-                # 循环请求分页数据：页数由第 1 页返回的 countPage 自动识别，直到取完所有页或达到安全上限
-                while page_num <= MAX_SEARCH_PAGES:
-                    logger.info("抓取 '%s' 第 %d 页...", brand_name, page_num)
-                    page_products, cp = await self._fetch_products_api(context, brand_name, page_num, page=page)
-                    if page_num == 1:
-                        count_page = cp  # 第 1 页的 countPage 为权威值
-                    logger.info("第 %d 页返回 %d 件商品（总页数=%d）", page_num, len(page_products), count_page)
+                logger.info("抓取 '%s' 第 1 页...", brand_name)
+                page_products, cp = await self._fetch_products_api(context, brand_name, 1, page=page)
+                pages_fetched += 1
+                count_page = cp
+                _collect(page_products)
 
-                    # 品牌归属校验：剔除搜索混入的其他品牌商品（如 L-com(诺通)）
-                    for p in page_products:
-                        bname = p.get("brand_name") or ""
-                        if bname and brand_name and brand_name not in bname:
-                            filtered_out += 1
-                            logger.debug("品牌归属不匹配，剔除: 目标='%s' 实际='%s' 商品=%s",
-                                         brand_name, bname, p.get("product_id"))
-                            continue
-                        products.append(p)
+                meta = self._last_search_meta or {}
+                total_count = int(meta.get("total_count") or 0)
+                page_size = int(meta.get("page_size") or 30) or 30
+                cats: list[tuple[str, int]] = [
+                    (str(c.get("value")), int(c.get("count") or 0))
+                    for c in (meta.get("catalog_group") or [])
+                    if str(c.get("value") or "").strip() and int(c.get("count") or 0) > 0
+                ]
+                cat_sum = sum(n for _, n in cats)
+                flat_cap = MAX_FLAT_QUERY_PAGES * page_size
+                capped = count_page >= MAX_FLAT_QUERY_PAGES and total_count >= flat_cap
+                if capped and len(cats) > 1 and cat_sum > total_count:
+                    split_categories = cats
+                    logger.info(
+                        "品牌 '%s' 命中站点单查询上限 %d 件；分类合计 %d 件（%d 个分类）→ 按分类拆分抓全",
+                        brand_name, total_count, cat_sum, len(cats),
+                    )
+                else:
+                    logger.info("第 1 页返回 %d 件商品（总页数=%d 总商品数=%s）",
+                                len(page_products), count_page, total_count or "?")
 
-                    if page_num >= count_page or not page_products:
-                        break
-                    page_num += 1
-                    # 请求频率控制：相邻分页请求间限速，尊重目标站点负载
-                    if page_num <= count_page:
+                if split_categories:
+                    stopped = False
+                    for cid, ccount in split_categories:
+                        if stopped:
+                            break
+                        cat_pages = max(1, (ccount + page_size - 1) // page_size)
+                        for pg in range(1, cat_pages + 1):
+                            if pages_fetched >= MAX_SPLIT_TOTAL_PAGES or len(products) >= MAX_PRODUCTS_PER_BRAND:
+                                stopped = True
+                                logger.info("品牌 '%s' 分类拆分达到安全上限（已抓 %d 页 / %d 件），提前结束",
+                                            brand_name, pages_fetched, len(products))
+                                break
+                            cat_products, _ = await self._fetch_products_api(
+                                context, brand_name, pg, page=page, catalog_id=cid)
+                            pages_fetched += 1
+                            if not cat_products:
+                                break
+                            _collect(cat_products)
+                            await asyncio.sleep(REQUEST_DELAY_SECONDS)
+                else:
+                    page_num = 1
+                    while page_num < count_page and page_num < MAX_SEARCH_PAGES:
+                        page_num += 1
+                        logger.info("抓取 '%s' 第 %d 页...", brand_name, page_num)
+                        page_products, _cp = await self._fetch_products_api(context, brand_name, page_num, page=page)
+                        pages_fetched += 1
+                        logger.info("第 %d 页返回 %d 件商品（总页数=%d）", page_num, len(page_products), count_page)
+                        if not page_products:
+                            break
+                        _collect(page_products)
                         await asyncio.sleep(REQUEST_DELAY_SECONDS)
             finally:
                 try:
@@ -718,8 +774,9 @@ class LCSCScraper:
                     seen.add(p["product_id"])
                     unique.append(p)
             result = unique[:MAX_PRODUCTS_PER_BRAND]
-            logger.info("商品抓取完成: 品牌='%s' 原始%d件 过滤%d件 去重后%d件 返回%d件",
-                        brand_name, len(products), filtered_out, len(unique), len(result))
+            logger.info("商品抓取完成: 品牌='%s' 原始%d件 过滤%d件 去重后%d件 返回%d件（请求%d页%s）",
+                        brand_name, len(products), filtered_out, len(unique), len(result), pages_fetched,
+                        "，分类拆分" if split_categories else "")
             return result
         finally:
             # 关闭超时保护：驱动连接假死时 context.close 可能永久挂起，
@@ -814,7 +871,7 @@ class LCSCScraper:
         finally:
             await context.close()
 
-    async def _fetch_products_api(self, context: BrowserContext, brand_name: str, page_num: int, page_size: int = 30, page: Page | None = None) -> tuple[list[dict], int]:
+    async def _fetch_products_api(self, context: BrowserContext, brand_name: str, page_num: int, page_size: int = 30, page: Page | None = None, catalog_id: str = "") -> tuple[list[dict], int]:
         """获取第 page_num 页商品，返回 (商品列表, 总页数)
 
         站点搜索 JSON API（so.szlcsc.com/query/product）已变更：未登录返回 411
@@ -831,7 +888,7 @@ class LCSCScraper:
         if owns_page:
             page = await context.new_page()
         try:
-            if page_num == 1:
+            if page_num == 1 and not catalog_id:
                 # 仅第 1 页导航一次：解析 SSR 内嵌数据（无需登录）
                 logger.info("请求搜索页: keyword='%s' page=1", brand_name)
                 url = LCSC_SEARCH_URL.format(quote(brand_name, safe=""))
@@ -869,15 +926,26 @@ class LCSCScraper:
                 total_count = search_result.get("totalCount")
                 records = search_result.get("productRecordList") or []
                 logger.debug("搜索页数据: 本页%d条 总页数%d 总商品数%s", len(records), count_page, total_count)
+                # 搜索元信息（供 fetch_products_by_brand 判断站点 1500 封顶 + 按分类拆分抓全）
+                self._last_search_meta = {
+                    "count_page": count_page,
+                    "total_count": total_count,
+                    "page_size": search_result.get("pageSize") or 30,
+                    "catalog_group": [
+                        {"label": c.get("label"), "value": c.get("value"), "count": c.get("count")}
+                        for c in (search_result.get("catalogGroup") or []) if isinstance(c, dict)
+                    ],
+                }
                 return [self._product_from_record(rec, brand_name) for rec in records], count_page
 
             # 第 2 页起：复用已加载页面（不再导航，避免触发 WAF 限流），用 fetch 调搜索 API
             # （浏览器指纹 + 登录态；未登录返回 411 时返回空，调用方据此停止翻页）
-            logger.info("请求搜索API(页面内fetch): keyword='%s' page=%d", brand_name, page_num)
+            logger.info("请求搜索API(页面内fetch): keyword='%s' page=%d%s", brand_name, page_num,
+                        (" catalog=%s" % catalog_id) if catalog_id else "")
             payload = {
                 "currentPage": page_num,
                 "pageSize": page_size,
-                "catalogIdFilter": "",
+                "catalogIdFilter": catalog_id or "",
                 "brandIdFilter": "",
                 "standardFilter": "",
                 "arrangeFilter": "",

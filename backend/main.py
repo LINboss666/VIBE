@@ -18,13 +18,13 @@ from pydantic import BaseModel, Field
 import backend.logger  # noqa: F401  初始化日志配置（控制台 + 文件）
 from backend.cache import cache
 from backend.paths import DATA_DIR, DIST_DIR
-from backend.scraper import scraper, LoginRequiredError
+from backend.scraper import scraper, LoginRequiredError, is_moq_suspect
+import backend.brand_analysis
 import backend.cookies
 import backend.pick
 import backend.search
 import backend.export_md
 from backend.calculator import ComboInputError, solve_combo
-from backend.brand_analysis import build_brand_analysis
 
 logger = logging.getLogger(__name__)
 
@@ -138,24 +138,21 @@ BRANDS_TTL = 1800
 PRODUCTS_TTL = 1800
 DETAIL_TTL = 1800
 
-# 品牌分析并发锁：避免多个请求同时触发全量分析
-_brand_analysis_lock = asyncio.Lock()
 # 数据抓取并发锁：同一 key 只执行一次真实爬取，其余请求等待复用结果
 # （解决 /products 与 /detail 并发请求导致同一品牌重复抓取的问题）
 _fetch_locks: dict[str, asyncio.Lock] = {}
 
 # ==================== 品牌类型分布（左侧品牌栏类型标签） ====================
-# 后台预热 + 24h 磁盘缓存 + 30min 内存缓存，避免首屏阻塞
-# 连续多少个品牌采样被重定向到登录页就提前终止（登录态失效时避免整轮 355 个品牌空转）
-_BRAND_SAMPLE_LOGIN_ABORT_STREAK = 3
+# 只读缓存：内存 30min → 磁盘 24h → 由挑货缓存派生（零网络）。
+# 不在请求时启动任何逐品牌采样：首次打开只拉品牌列表，不爬品牌内部商品——
+# 商品只在「挑货」（全量）/ 点开某个品牌（单品牌）/ 更新商品（增量）时才爬。
 BRAND_TYPES_TTL = 1800
 BRAND_TYPES_CACHE_FILE = DATA_DIR / "brand_types.json"
 BRAND_TYPES_CACHE_TTL = 24 * 3600
 _brand_types_lock = asyncio.Lock()
 _brand_types_cache: dict | None = None
-_brand_types_task: asyncio.Task | None = None
-# 采样过程中的增量进度（供接口在任务完成前返回已完成品牌的数据）
-_brand_types_progress: list | None = None
+# 没有任何挑货缓存可派生推荐时的空结果内存缓存（秒），避免每次请求都重扫缓存
+_REC_EMPTY_TTL = 60
 
 
 def _get_fetch_lock(key: str) -> asyncio.Lock:
@@ -222,44 +219,30 @@ def _save_brand_types(result: list, failed: int) -> None:
         logger.error("品牌类型分布落盘失败: %s", e)
 
 
-async def _build_brand_types() -> dict:
-    """后台任务：逐品牌采样第 1 页商品类型分布，结果落盘 24h 缓存（增量落盘防崩溃丢失）"""
-    global _brand_types_cache, _brand_types_progress
-    brands_data = cache.get("brands")
-    if not brands_data:
-        return {"brands": [], "ready": False}
-    brands = brands_data.get("brands", [])
-    logger.info("开始品牌类型分布采样：共 %d 个品牌", len(brands))
-    result = []
-    failed = 0
+def _brand_types_from_pick_cache(brands: list[dict]) -> list[dict]:
+    """由挑货缓存（data/pick/<brand_id>.json 里的商品带 product_type）派生品牌类型分布：零网络。
+
+    挑货 / 单品牌爬取 / 更新商品 都会写挑货缓存，所以只要爬过商品就能算出类型标签。
+    """
     try:
-        for i, b in enumerate(brands, 1):
-            try:
-                types = await scraper.fetch_brand_types(b["brand_name"])
-                if getattr(scraper, "_login_required_streak", 0) >= _BRAND_SAMPLE_LOGIN_ABORT_STREAK:
-                    logger.warning(
-                        "品牌类型采样提前终止：连续 %d 个品牌被重定向到登录页（登录态可能已失效，请重新获取 Cookie）",
-                        getattr(scraper, "_login_required_streak", 0),
-                    )
-                    break
-                if types:  # 采样为空（未登录被重定向 / 无商品）不落盘空条目
-                    result.append({
-                        "brand_id": b["brand_id"],
-                        "brand_name": b["brand_name"],
-                        "types": types,
-                    })
-            except Exception as e:
-                failed += 1
-                logger.debug("品牌类型采样失败 %s: %s", b.get("brand_name"), e)
-            if i % 20 == 0:
-                logger.info("品牌类型采样进度: %d/%d", i, len(brands))
-                _brand_types_progress = list(result)
-                _save_brand_types(result, failed)
-    finally:
-        _brand_types_progress = list(result)
-    _save_brand_types(result, failed)
-    _brand_types_cache = {"built_at": time.time(), "brands": result}
-    return {"brands": result, "ready": True}
+        data = backend.pick.load_cache()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("品牌类型派生读取挑货缓存失败: %s", str(e)[:120])
+        return []
+    pick_brands = data.get("brands") or {}
+    out: list[dict] = []
+    for b in brands or []:
+        entry = pick_brands.get(b.get("brand_id")) or {}
+        products = entry.get("products") or []
+        if not products:
+            continue
+        counter: dict[str, int] = {}
+        for p in products:
+            t = p.get("product_type") or "其他"
+            counter[t] = counter.get(t, 0) + 1
+        types = [{"type": t, "count": n} for t, n in sorted(counter.items(), key=lambda x: -x[1])[:8]]
+        out.append({"brand_id": b["brand_id"], "brand_name": b.get("brand_name", ""), "types": types})
+    return out
 
 
 def _remap_brand_types(entries: list, brands: list[dict] | None) -> list:
@@ -282,27 +265,28 @@ def _remap_brand_types(entries: list, brands: list[dict] | None) -> list:
 
 @app.get("/api/brands/types")
 async def get_brand_types():
-    """获取各品牌商品类型分布（后台预热 + 24h 磁盘缓存 + 30min 内存缓存；未就绪返回 ready=false，前端轮询）"""
-    global _brand_types_cache, _brand_types_task, _brand_types_progress
+    """各品牌商品类型分布：只读缓存（内存 30min → 磁盘 24h → 由挑货缓存派生），不发起任何网络采样。
+
+    首次打开只拉品牌列表；没有任何缓存时返回空列表 + ready=true（前端不再轮询等待采样）。
+    """
+    global _brand_types_cache
     async with _brand_types_lock:
         brands_data = cache.get("brands") or {}
         brands = brands_data.get("brands") or []
-        # 内存缓存：30 分钟 TTL（BRAND_TYPES_TTL）
         if _brand_types_cache and (time.time() - float(_brand_types_cache.get("built_at") or 0)) < BRAND_TYPES_TTL:
             return {"brands": _remap_brand_types(_brand_types_cache.get("brands", []), brands), "ready": True}
-        if _brand_types_cache:
-            _brand_types_cache = None  # 内存缓存过期：下面从磁盘（24h）重载或重新采样
-        if _brand_types_task is not None and not _brand_types_task.done():
-            # 采样进行中：返回已完成品牌的增量数据，前端继续轮询直至 ready
-            progress = _brand_types_progress or []
-            return {"brands": _remap_brand_types(progress, brands), "ready": False}
+        _brand_types_cache = None
         disk = _load_brand_types_file()
         if disk:
             _brand_types_cache = disk
             return {"brands": _remap_brand_types(disk.get("brands", []), brands), "ready": True}
-        logger.info("启动品牌类型分布后台预热")
-        _brand_types_task = asyncio.create_task(_build_brand_types())
-        return {"brands": [], "ready": False}
+        derived = _brand_types_from_pick_cache(brands)
+        if derived:
+            _save_brand_types(derived, 0)
+            _brand_types_cache = {"built_at": time.time(), "brands": derived}
+            logger.info("品牌类型分布由挑货缓存派生: %d 个品牌（零网络）", len(derived))
+            return {"brands": _remap_brand_types(derived, brands), "ready": True}
+        return {"brands": [], "ready": True}
 
 
 # ==================== 商品分页 / 过滤 / 统计工具 ====================
@@ -382,63 +366,138 @@ def _build_products_page(
     return result
 
 
-def _merge_cached_moq(products: list[dict], brand_name: str) -> int:
-    """将挑货缓存中已验证的真实 MOQ 合并进实时爬取结果（按 numeric_id 匹配）
+def _pick_entry_for_brand(brand_id: str) -> dict | None:
+    """挑货缓存（data/pick/<brand_id>.json，经内存快照）里该品牌的条目；没有返回 None。"""
+    try:
+        data = backend.pick.load_cache()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取挑货缓存失败: %s", str(e)[:120])
+        return None
+    return (data.get("brands") or {}).get(brand_id)
 
-    缓存即使过期（24h TTL），MOQ 作为商品固有属性仍可靠；优先复用可避免重复
-    请求详情页，也保证 WAF 拦截时已验证明细不丢失。仅当缓存 MOQ>1 且高于当前
-    搜索值时覆盖。返回合并修正的件数。
+
+def _cached_brand_products(brand_id: str) -> list[dict]:
+    """内存缓存 → 挑货缓存里的商品列表；都没有返回 []。"""
+    mem = cache.get(f"products_{brand_id}")
+    if mem and mem.get("products"):
+        return mem["products"]
+    entry = _pick_entry_for_brand(brand_id)
+    if entry and entry.get("products"):
+        return entry["products"]
+    return []
+
+
+def _remember_brand_products(brand_id: str, brand_name: str, entry: dict) -> None:
+    """把品牌商品写入内存缓存（30min TTL）并让品牌详情缓存失效。"""
+    cache.set(f"products_{brand_id}", {
+        "products": entry.get("products") or [],
+        "brand_id": brand_id,
+        "brand_name": brand_name,
+        "last_updated": now_cst(),
+        "cached_at": entry.get("cached_at"),
+    }, ttl=PRODUCTS_TTL)
+    cache.delete(f"brand_detail_{brand_id}")
+
+
+def _carry_over_moq(new_p: dict, old_p: dict) -> None:
+    """老商品：旧缓存里已修正过的 MOQ 更大 → 保留旧值（重爬不做 MOQ 增强，避免把 MOQ 打回搜索值 1）。"""
+    try:
+        old_moq = int(old_p.get("moq") or 1)
+    except (TypeError, ValueError):
+        old_moq = 1
+    try:
+        new_moq = int(new_p.get("moq") or 1)
+    except (TypeError, ValueError):
+        new_moq = 1
+    if old_moq > new_moq:
+        new_p["moq"] = old_moq
+        new_p["min_buy_number"] = max(int(new_p.get("min_buy_number") or 1), old_moq)
+
+
+def _diff_brand_products(old_products: list[dict], fresh: list[dict]) -> dict:
+    """对比旧缓存与新爬取的商品列表（按 product_id）：
+
+    - 保留（两边都有）：沿用旧缓存里已修正过的 MOQ / min_buy_number（重爬不增强）；
+    - 新增（只在 fresh 里）：返回给调用方，只对它们做详情页 MOQ 增强；
+    - 消失（只在 old 里）：仅记录 product_id 供前端提示。
     """
-    data = backend.pick.load_cache()
-    entry = next(
-        (e for e in data.get("brands", {}).values() if e.get("brand_name") == brand_name),
-        None,
-    )
-    if not entry:
-        return 0
-    cached_moq = {
-        str(p.get("numeric_id") or ""): int(p.get("moq") or 1)
-        for p in entry.get("products") or []
-        if int(p.get("moq") or 1) > 1
+    old_by_id: dict[str, dict] = {}
+    for p in old_products or []:
+        pid = str(p.get("product_id") or p.get("product_code") or "")
+        if pid:
+            old_by_id[pid] = p
+    merged: list[dict] = []
+    added_products: list[dict] = []
+    added_ids: list[str] = []
+    seen: set[str] = set()
+    for p in fresh:
+        pid = str(p.get("product_id") or p.get("product_code") or "")
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        old = old_by_id.get(pid)
+        if old is not None:
+            _carry_over_moq(p, old)
+        else:
+            added_products.append(p)
+            added_ids.append(pid)
+        merged.append(p)
+    removed_ids = [pid for pid in old_by_id if pid not in seen]
+    return {"merged": merged, "added_products": added_products, "added_ids": added_ids, "removed_ids": removed_ids}
+
+
+async def _crawl_brand_products_single(brand_id: str, brand_name: str) -> list[dict]:
+    """单品牌商品列表爬取（只爬搜索接口，不做详情页 MOQ 增强）→ 写入挑货缓存 + 内存缓存。
+
+    用于「点开某个品牌」且没有任何缓存时的按需单爬；MOQ 增强留给挑货 / 更新商品(仅新增) / 点开商品详情。
+    """
+    raw = await scraper.fetch_products_by_brand(brand_name)
+    products = backend.pick._validate_products(raw or [])
+    if not products:
+        return []
+    entry = {
+        "brand_name": brand_name,
+        "products": products,
+        "cached_at": time.time(),
+        "count": len(products),
+        "moq_attempted": [],
     }
-    if not cached_moq:
-        return 0
-    merged = 0
-    for p in products:
-        nid = str(p.get("numeric_id") or "")
-        m = cached_moq.get(nid)
-        if m and int(p.get("moq") or 1) < m:
-            p["moq"] = m
-            p["min_buy_number"] = max(int(p.get("min_buy_number") or 1), m)
-            merged += 1
-    return merged
-
-
-async def _fetch_and_enhance_brand_products(brand_name: str) -> list[dict]:
-    """实时爬取品牌商品，并对存疑商品执行详情页 MOQ 增强（与挑货共用判定逻辑）
-
-    搜索接口的起订量字段（minBuyNumber/价格首档）多数为 1（看似可散买），真实起订量
-    只在详情页可见。实时爬取路径必须同样执行增强，否则未挑货或缓存过期时 MOQ 会
-    错误显示为 1。WAF/网络异常时静默保留搜索值（MOQ 不劣化，仅少修正），不阻塞返回。
-    """
-    products = await scraper.fetch_products_by_brand(brand_name)
-    if products:
-        # 1) 先合并挑货缓存中已验证明细（零网络开销；合并后不再视为存疑，减少详情页请求）
-        merged = _merge_cached_moq(products, brand_name)
-        if merged:
-            logger.info("实时爬取合并缓存MOQ: '%s' %d 件", brand_name, merged)
-        # 2) 详情页增强（内置搜索爬取后的冷却），拦截时保留搜索值
-        try:
-            enhanced, blocked = await scraper.enhance_products_moq(products)
-            if enhanced:
-                logger.info("实时爬取 MOQ 增强: '%s' %d 件", brand_name, enhanced)
-            elif blocked:
-                logger.warning("实时爬取 MOQ 增强被拦截 %d 件（保留搜索值）: '%s'",
-                               blocked, brand_name)
-        except Exception as e:
-            logger.warning("实时爬取 MOQ 增强失败（保留搜索值）: '%s': %s",
-                           brand_name, str(e)[:150])
+    await asyncio.to_thread(backend.pick.save_brand, brand_id, entry)
+    _remember_brand_products(brand_id, brand_name, entry)
+    logger.info("单品牌爬取完成: brand='%s' %d 件（仅搜索列表，未做MOQ增强；已写入缓存）", brand_name, len(products))
     return products
+
+
+def _find_cached_product(product_id: str, brand_id: str = "") -> tuple[str, str, dict, dict] | None:
+    """在内存缓存 / 挑货缓存里按 product_id 找商品。返回 (brand_id, brand_name, product, entry) 或 None。"""
+    candidates: list[str] = []
+    if brand_id:
+        candidates.append(brand_id)
+    else:
+        try:
+            candidates.extend(list((backend.pick.load_cache().get("brands") or {}).keys()))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("读取挑货缓存失败: %s", str(e)[:120])
+        for k in cache.keys():
+            if k.startswith("products_"):
+                bid = k[len("products_"):]
+                if bid not in candidates:
+                    candidates.append(bid)
+    for bid in candidates:
+        mem = cache.get(f"products_{bid}")
+        entry = None
+        if mem and mem.get("products"):
+            entry = {"brand_name": mem.get("brand_name") or bid, "products": mem["products"], "from": "memory"}
+        else:
+            pe = _pick_entry_for_brand(bid)
+            if pe and pe.get("products"):
+                entry = pe
+        if not entry:
+            continue
+        for prod in entry.get("products") or []:
+            if str(prod.get("product_id") or prod.get("product_code") or "") == product_id:
+                return bid, entry.get("brand_name") or bid, prod, entry
+    return None
 
 
 async def _resolve_brand(brand_id: str) -> dict | None:
@@ -468,51 +527,223 @@ async def get_products(
     q: str = "",
     type: str | None = None,
 ):
-    """获取品牌下的商品列表（分页按需加载：仅返回当前页数据 + 总数/总页数/类型分布）
+    """品牌商品列表（分页按需加载）：**默认先用缓存**，没有任何缓存才单独爬这一个品牌。
 
-    page/page_size: 分页参数，默认每页 50 条；q: 品牌内搜索关键词；type: 类型过滤
+    读取顺序：
+      1) 内存缓存（30min TTL）→ from_cache=true, source=memory
+      2) 挑货缓存 data/pick/<brand_id>.json（挑货 / 单品牌爬取 / 更新商品 都会写）→ from_cache=true, source=pick
+      3) 都没有 → 只单独爬这一个品牌（仅搜索列表，不做详情页 MOQ 增强）→ 写缓存后返回 from_cache=false, source=live
+
+    首次打开只拉品牌列表；全量爬取由「挑货」负责；缓存更新用 POST /api/brands/{brand_id}/products/refresh。
     """
     page_size = max(1, min(page_size, MAX_PAGE_SIZE))
     cache_key = f"products_{brand_id}"
     async with _get_fetch_lock(cache_key):
         cached = cache.get(cache_key)
-        if cached:
-            logger.debug("商品列表命中缓存: %s (%s)", brand_id, cached.get("last_updated"))
+        if cached and cached.get("products"):
+            logger.debug("商品列表命中内存缓存: %s (%s)", brand_id, cached.get("last_updated"))
             return _build_products_page(
-                cached.get("products", []), brand_id,
-                cached.get("brand_name", brand_id),
-                page, page_size, q, type, cached.get("last_updated", ""),
+                cached["products"], brand_id, cached.get("brand_name") or brand_id,
+                page, page_size, q, type, cached.get("last_updated") or "",
+                extra={"from_cache": True, "source": "memory", "cached_at": cached.get("cached_at")},
             )
 
-        # 先获取品牌信息（内存里没有品牌列表时会自动拉取一次；未知 brand_id 直接 404）
+        entry = _pick_entry_for_brand(brand_id)
+        if entry and entry.get("products"):
+            logger.debug("商品列表命中挑货缓存: %s", brand_id)
+            return _build_products_page(
+                entry["products"], brand_id, entry.get("brand_name") or brand_id,
+                page, page_size, q, type, "",
+                extra={
+                    "from_cache": True, "source": "pick",
+                    "cached_at": entry.get("cached_at"),
+                    "cache_days": backend.pick.get_cache_days(),
+                    "count": len(entry.get("products") or []),
+                },
+            )
+
+        # 没有任何缓存 → 只单独爬这一个品牌（搜索列表，不做 MOQ 增强）
         brand = await _resolve_brand(brand_id)
         if not brand:
             raise HTTPException(status_code=404, detail=f"未知品牌 ID：{brand_id}")
         brand_name = brand["brand_name"]
-        logger.info("商品列表请求: brand_id=%s brand_name='%s'", brand_id, brand_name)
-
+        logger.info("商品列表请求（无缓存 → 单品牌爬取，仅搜索列表）: brand_id=%s brand_name='%s'", brand_id, brand_name)
         try:
-            products = await _fetch_and_enhance_brand_products(brand_name)
-            if products:
-                result = {
-                    "products": products,
-                    "brand_id": brand_id,
-                    "brand_name": brand_name,
-                    "last_updated": now_cst(),
-                }
-                cache.set(cache_key, result, ttl=PRODUCTS_TTL)
-                logger.info("商品列表爬取成功: brand='%s' 共%d件", brand_name, len(products))
-                return _build_products_page(
-                    products, brand_id, brand_name, page, page_size, q, type, now_cst(),
-                )
-            logger.warning("商品列表爬取返回空: brand='%s'", brand_name)
+            products = await _crawl_brand_products_single(brand_id, brand_name)
         except LoginRequiredError as e:
             logger.warning("商品列表需登录: brand='%s': %s", brand_name, e)
-            raise HTTPException(status_code=401, detail=str(e))
-        except Exception as e:
+            raise HTTPException(status_code=401, detail=str(e)) from None
+        except Exception as e:  # noqa: BLE001
             logger.error("商品列表爬取异常: brand='%s': %s", brand_name, e, exc_info=True)
+            raise HTTPException(status_code=503, detail=f"商品数据爬取失败（{brand_name}），请稍后重试") from None
+        if not products:
+            logger.warning("商品列表爬取返回空: brand='%s'", brand_name)
+            raise HTTPException(status_code=503, detail=f"商品数据爬取失败（{brand_name}），请稍后重试")
+        entry = _pick_entry_for_brand(brand_id) or {"brand_name": brand_name, "products": products, "cached_at": time.time()}
+        return _build_products_page(
+            products, brand_id, brand_name, page, page_size, q, type, now_cst(),
+            extra={"from_cache": False, "source": "live", "cached_at": entry.get("cached_at"),
+                   "cache_days": backend.pick.get_cache_days(), "count": len(products)},
+        )
 
-        raise HTTPException(status_code=503, detail=f"商品数据爬取失败（{brand_name}），请稍后重试")
+
+@app.post("/api/brands/{brand_id}/products/refresh")
+async def refresh_brand_products(
+    brand_id: str,
+    page: int = 1,
+    page_size: int = DEFAULT_PAGE_SIZE,
+):
+    """「更新商品」：重爬该品牌商品列表 → 与缓存对比新增/消失 → **只对新增商品做详情页 MOQ 增强**。
+
+    - 已有商品（两次都有）：不做 MOQ 增强，沿用缓存里已修正过的 MOQ / min_buy_number；
+    - 新增商品（只在本次爬取里）：按存疑规则做详情页 MOQ 增强（enhance_products_moq 内部过滤 is_moq_suspect）；
+    - 消失商品（只在旧缓存里）：从列表移除并在 refresh.removed 里列出；
+    - 结果写回挑货缓存（data/pick/<brand_id>.json）与内存缓存；返回首页数据 + refresh 摘要。
+    """
+    page_size = max(1, min(page_size, MAX_PAGE_SIZE))
+    brand = await _resolve_brand(brand_id)
+    if not brand:
+        raise HTTPException(status_code=404, detail=f"未知品牌 ID：{brand_id}")
+    brand_name = brand["brand_name"]
+    cache_key = f"products_{brand_id}"
+
+    async with _get_fetch_lock(cache_key):
+        old_entry = _pick_entry_for_brand(brand_id)
+        mem = cache.get(cache_key)
+        if mem and mem.get("products"):
+            old_products = mem["products"]
+        elif old_entry and old_entry.get("products"):
+            old_products = old_entry["products"]
+        else:
+            old_products = []
+        old_attempted = set((old_entry or {}).get("moq_attempted") or [])
+
+        t0 = time.perf_counter()
+        try:
+            raw = await scraper.fetch_products_by_brand(brand_name)
+        except LoginRequiredError as e:
+            logger.warning("更新商品需登录: brand='%s': %s", brand_name, e)
+            raise HTTPException(status_code=401, detail=str(e)) from None
+        except Exception as e:  # noqa: BLE001
+            logger.error("更新商品爬取异常: brand='%s': %s", brand_name, e, exc_info=True)
+            raise HTTPException(status_code=503, detail=f"商品数据爬取失败（{brand_name}），请稍后重试") from None
+        fresh = backend.pick._validate_products(raw or [])
+        if not fresh:
+            raise HTTPException(status_code=503, detail=f"商品数据爬取失败（{brand_name}）：返回空列表")
+
+        diff = _diff_brand_products(old_products, fresh)
+        added_products = diff["added_products"]
+
+        # 只对「新增商品」做 MOQ 增强（已有商品一个详情页请求都不发）
+        enhanced = 0
+        blocked = 0
+        added_suspect_ids: list[str] = []
+        if added_products:
+            added_suspect_ids = [
+                str(p.get("numeric_id") or "") for p in added_products
+                if str(p.get("numeric_id") or "") and is_moq_suspect(p)
+            ]
+            try:
+                enhanced, blocked = await scraper.enhance_products_moq(added_products)
+            except LoginRequiredError as e:
+                logger.warning("更新商品-新增商品MOQ增强需登录: '%s': %s", brand_name, e)
+                enhanced, blocked = 0, 0
+            except Exception as e:  # noqa: BLE001
+                logger.warning("更新商品-新增商品MOQ增强失败（保留搜索值）: '%s': %s", brand_name, str(e)[:150])
+            # enhance_products_moq 只处理新增里 is_moq_suspect 的商品；记录已尝试编号避免挑货重复请求
+            if added_suspect_ids and enhanced == 0 and blocked == 0:
+                # 新增里没有存疑商品 → 不会有详情页请求
+                added_suspect_ids = []
+
+        entry = {
+            "brand_name": brand_name,
+            "products": diff["merged"],
+            "cached_at": time.time(),
+            "count": len(diff["merged"]),
+            "moq_attempted": sorted(old_attempted | set(added_suspect_ids)),
+        }
+        await asyncio.to_thread(backend.pick.save_brand, brand_id, entry)
+        _remember_brand_products(brand_id, brand_name, entry)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
+        logger.info(
+            "更新商品完成: '%s' 旧%d → 新%d 件；新增%d（MOQ增强%d，拦截%d） 消失%d 耗时%.0fms",
+            brand_name, len(old_products), len(diff["merged"]), len(diff["added_ids"]),
+            enhanced, blocked, len(diff["removed_ids"]), elapsed_ms,
+        )
+        page_obj = _build_products_page(
+            diff["merged"], brand_id, brand_name, page, page_size, "", None, now_cst(),
+            extra={"from_cache": False, "source": "refresh", "cached_at": entry["cached_at"],
+                   "cache_days": backend.pick.get_cache_days(), "count": len(diff["merged"])},
+        )
+        page_obj["refresh"] = {
+            "old_total": len(old_products),
+            "new_total": len(diff["merged"]),
+            "added_count": len(diff["added_ids"]),
+            "removed_count": len(diff["removed_ids"]),
+            "added": diff["added_ids"][:50],
+            "removed": diff["removed_ids"][:50],
+            "enhanced_count": enhanced,
+            "blocked": blocked,
+            "elapsed_ms": elapsed_ms,
+        }
+        return page_obj
+
+
+class ProductDetailRefreshBody(BaseModel):
+    """点开商品详情时单独爬该商品（可选传 brand_id 缩小查找范围）。"""
+    brand_id: str = Field(default="", max_length=100)
+
+
+@app.post("/api/products/{product_id}/detail-refresh")
+async def refresh_product_detail(product_id: str, body: ProductDetailRefreshBody | None = None):
+    """点开某一商品时才单独爬**这一个**商品的详情页（提取真实起订量 MOQ）并写回缓存。
+
+    - 只发 1 次详情页请求（不是品牌级爬取）；
+    - 从缓存（内存 / 挑货缓存）里找该商品拿 numeric_id；找不到回 404；
+    - 详情页提取到更大的 MOQ 才写回（moq / min_buy_number），并落盘到挑货缓存；
+    - 返回 {product_id, brand_id, before, moq, changed, blocked}。
+    """
+    product_id = (product_id or "").strip()
+    if not product_id:
+        raise HTTPException(status_code=422, detail="缺少商品编号")
+    brand_id = ((body.brand_id if body else "") or "").strip()
+    found = _find_cached_product(product_id, brand_id)
+    if not found:
+        raise HTTPException(status_code=404, detail="该商品不在任何缓存里（请先加载/更新所属品牌商品）")
+    bid, brand_name, product, entry = found
+    numeric_id = str(product.get("numeric_id") or "")
+    if not numeric_id:
+        raise HTTPException(status_code=422, detail="该商品缺少 numeric_id，无法抓取详情页")
+    before = int(product.get("moq") or 1)
+    try:
+        moq_map, blocked = await scraper.fetch_detail_moqs([numeric_id], concurrency=1)
+    except LoginRequiredError as e:
+        raise HTTPException(status_code=401, detail=str(e)) from None
+    except Exception as e:  # noqa: BLE001
+        logger.warning("单商品详情页抓取失败 %s(%s): %s", product_id, numeric_id, str(e)[:150])
+        raise HTTPException(status_code=503, detail="详情页抓取失败，请稍后重试") from None
+    moq = int((moq_map or {}).get(numeric_id) or 0)
+    changed = False
+    if moq > before:
+        product["moq"] = moq
+        product["min_buy_number"] = max(int(product.get("min_buy_number") or 1), moq)
+        changed = True
+        # 落盘：把更新后的商品列表写回挑货缓存（entry 可能来自内存缓存，重新取挑货条目确保写的是最新）
+        pe = _pick_entry_for_brand(bid)
+        if pe is not None:
+            attempted = set(pe.get("moq_attempted") or [])
+            attempted.add(numeric_id)
+            pe["moq_attempted"] = sorted(attempted)
+            pe.setdefault("cached_at", entry.get("cached_at") or time.time())
+            pe.setdefault("count", len(pe.get("products") or []))
+            await asyncio.to_thread(backend.pick.save_brand, bid, pe)
+        cache.delete(f"brand_detail_{bid}")
+        logger.info("单商品详情页 MOQ 更新: %s %s MOQ %d → %d（brand=%s）", product_id, numeric_id, before, moq, brand_name)
+    return {
+        "product_id": product_id, "brand_id": bid, "brand_name": brand_name,
+        "before": before, "moq": moq if moq > before else before,
+        "changed": changed, "blocked": blocked,
+    }
 
 
 class PriceTierInput(BaseModel):
@@ -762,32 +993,11 @@ async def get_brand_detail(brand_id: str):
     if not brand:
         raise HTTPException(status_code=404, detail="Brand not found")
 
-    # 商品数据：与 /products 共用抓取锁与缓存，避免同一品牌被并发重复爬取
-    products_key = f"products_{brand_id}"
-    async with _get_fetch_lock(products_key):
-        products_data = cache.get(products_key)
-        if not products_data:
-            try:
-                products = await _fetch_and_enhance_brand_products(brand["brand_name"])
-                if products:
-                    products_data = {
-                        "products": products,
-                        "brand_id": brand_id,
-                        "brand_name": brand["brand_name"],
-                        "last_updated": now_cst(),
-                    }
-                    cache.set(products_key, products_data, ttl=PRODUCTS_TTL)
-                else:
-                    logger.warning("品牌详情-商品爬取返回空: brand='%s'", brand["brand_name"])
-            except LoginRequiredError as e:
-                logger.warning("品牌详情-商品需登录: brand='%s': %s", brand["brand_name"], e)
-                raise HTTPException(status_code=401, detail=str(e))
-            except Exception as e:
-                logger.error("品牌详情-商品抓取异常: %s", e, exc_info=True)
-    # 爬取失败且无缓存时返回明确错误，不展示任何占位/虚构商品
-    if not products_data:
-        raise HTTPException(status_code=503, detail=f"商品数据爬取失败（{brand['brand_name']}），请稍后重试")
-    products = products_data.get("products", [])
+    # 商品数据只读缓存（内存 → 挑货缓存）；不在详情接口里爬商品：
+    # 只有「挑货」/ 点开品牌（无缓存时）/ 更新商品 才会爬
+    products = _cached_brand_products(brand_id)
+    if not products:
+        raise HTTPException(status_code=404, detail="该品牌商品尚未缓存：点开品牌后点「更新商品」，或先执行挑货")
 
     # 聚合画像
     type_map: dict[str, int] = {}
@@ -823,52 +1033,68 @@ async def get_brand_detail(brand_id: str):
     return result
 
 
-# 推荐分析失败/空结果的短期负面缓存（60s）：避免一次失败后每个请求都再跑 2-3 分钟全量采样
-_REC_FAIL_TTL = 60.0
-_rec_fail: dict = {"ts": 0.0, "payload": None}
-
-
 @app.get("/api/brands/recommended")
 async def get_recommended_brands():
-    """品牌推荐：基于近期销量/库存/品类/文档/优惠加权评分，返回 Top 推荐品牌
-    分析结果落盘缓存（24h），首次计算约 2-3 分钟；失败/空结果做 60s 短期负面缓存"""
+    """品牌推荐（只读缓存，零网络爬取）：内存 → 24h 分析缓存 → 由挑货缓存里的商品数据派生。
+
+    首次打开只拉品牌列表，不会为了推荐去逐品牌采样商品（旧实现会爬 355 个品牌的第一页，几十分钟）。
+    没有任何挑货缓存时返回空列表 + 明确提示：先「挑货」缓存商品（或更新某个品牌商品后再试）。
+    """
     cached = cache.get("brands_recommended")
     if cached:
         return cached
-    if _rec_fail["payload"] is not None and time.time() - _rec_fail["ts"] < _REC_FAIL_TTL:
-        return _rec_fail["payload"]
 
-    # 品牌列表（复用缓存，避免重复爬取）
     brands_data = cache.get("brands")
     if not brands_data:
-        brands_data = await get_brands()
-    brands = brands_data.get("brands", [])
-
-    async with _brand_analysis_lock:
-        # 双重检查：等待锁期间可能已有请求完成
-        cached = cache.get("brands_recommended")
-        if cached:
-            return cached
         try:
-            analysis = await build_brand_analysis(scraper, brands)
-            recommended = analysis.get("recommended") or []
-            if not recommended:
-                err = ("登录态已失效（品牌采样连续被重定向到登录页），请重新获取 Cookie 后重试"
-                       if analysis.get("aborted") == "login_required" else "分析无有效数据")
-                payload = {"recommended": [], "total_analyzed": 0, "built_at": None, "error": err}
-                _rec_fail.update(ts=time.time(), payload=payload)
-                return payload
-            result = {
-                "recommended": recommended[:30],
-                "total_analyzed": analysis.get("total_analyzed", len(recommended)),
-                "built_at": now_cst(),
-            }
-            cache.set("brands_recommended", result, ttl=3600)
-            logger.info("推荐品牌接口返回: Top%d", len(result["recommended"]))
-            return result
-        except Exception as e:
-            logger.error("品牌分析异常: %s", e, exc_info=True)
-            raise HTTPException(status_code=500, detail="品牌分析失败，请稍后重试")
+            brands_data = await get_brands()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("推荐品牌：品牌列表不可用: %s", str(e)[:120])
+            brands_data = {}
+    brands = (brands_data or {}).get("brands") or []
+    if not brands:
+        return {"recommended": [], "total_analyzed": 0, "built_at": None, "error": "品牌列表为空，暂无推荐数据"}
+
+    # 1) 已有分析缓存（24h 落盘，按 brand_name 对齐 brand_id；不访问网络）
+    prev = backend.brand_analysis.cached_analysis(brands)
+    if prev and prev.get("recommended"):
+        built = prev.get("built_at")
+        payload = {
+            "recommended": prev["recommended"][:30],
+            "total_analyzed": prev.get("total_analyzed") or len(prev["recommended"]),
+            "built_at": datetime.fromtimestamp(built, CST).isoformat() if built else now_cst(),
+            "source": "analysis_cache",
+        }
+        cache.set("brands_recommended", payload, ttl=3600)
+        logger.info("推荐品牌返回: Top%d（分析缓存）", len(payload["recommended"]))
+        return payload
+
+    # 2) 由挑货缓存里的商品数据算指标（零网络）
+    try:
+        pick_brands = backend.pick.load_cache().get("brands") or {}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("推荐品牌：读取挑货缓存失败: %s", str(e)[:120])
+        pick_brands = {}
+    analysis = backend.brand_analysis.build_brand_analysis_from_cache(pick_brands, brands)
+    recommended = analysis.get("recommended") or []
+    if recommended:
+        payload = {
+            "recommended": recommended[:30],
+            "total_analyzed": analysis.get("total_analyzed") or len(recommended),
+            "built_at": now_cst(),
+            "source": "pick_cache",
+        }
+        cache.set("brands_recommended", payload, ttl=3600)
+        logger.info("推荐品牌返回: Top%d（由挑货缓存派生，零网络）", len(payload["recommended"]))
+        return payload
+
+    # 3) 没有挑货缓存：空结果 + 提示（短缓存，避免每次请求重扫缓存）
+    payload = {
+        "recommended": [], "total_analyzed": 0, "built_at": None,
+        "error": "暂无推荐数据：请先执行「挑货」缓存商品（或点开某个品牌点「更新商品」后再试）",
+    }
+    cache.set("brands_recommended", payload, ttl=int(_REC_EMPTY_TTL))
+    return payload
 
 
 @app.get("/api/coupons")

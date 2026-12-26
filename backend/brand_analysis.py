@@ -108,24 +108,116 @@ def _save_cache(data: dict) -> None:
         logger.error("品牌分析缓存写入失败: %s", e)
 
 
-async def build_brand_analysis(scraper, brands: list[dict]) -> dict:
-    """全量分析：采样各品牌商品指标 → 评分 → 排序，返回 {recommended, total_analyzed}"""
+def metrics_from_products(products: list[dict]) -> dict:
+    """从已缓存的全量商品列表聚合品牌指标（与 fetch_brand_metrics 同口径，但零网络）。
+
+    用于「不爬商品也能算推荐」：挑货缓存 / 单品牌缓存里的商品带 stock / recent_sales /
+    product_type / datasheet_url / price，足够算出售价、库存、品类丰富度与手册覆盖率。
+    """
+    n = len(products)
+    total_stock = 0
+    max_stock = 0
+    recent_sales = 0
+    datasheet_count = 0
+    types: set = set()
+    prices: list[float] = []
+    for p in products:
+        stock = p.get("stock") or 0
+        try:
+            stock = int(stock)
+        except (TypeError, ValueError):
+            stock = 0
+        total_stock += stock
+        if stock > max_stock:
+            max_stock = stock
+        try:
+            recent_sales += int(p.get("recent_sales") or 0)
+        except (TypeError, ValueError):
+            pass
+        if p.get("product_type"):
+            types.add(p["product_type"])
+        if p.get("datasheet_url"):
+            datasheet_count += 1
+        price = p.get("price")
+        if isinstance(price, (int, float)) and price > 0:
+            prices.append(price)
+    return {
+        "sample_count": n,
+        "total_stock": total_stock,
+        "max_stock": max_stock,
+        "recent_sales": recent_sales,
+        "type_count": len(types),
+        "datasheet_ratio": round(datasheet_count / n, 3) if n else 0,
+        "avg_price": round(sum(prices) / len(prices), 4) if prices else 0,
+    }
+
+
+def _rank_analyzed(analyzed: list[dict]) -> list[dict]:
+    """按全局最大值归一化 → 打分 → 按分数降序（附 rank）。"""
+    maxes = {
+        "sales": max((x["metrics"].get("recent_sales", 0) for x in analyzed), default=0),
+        "stock": max((x["metrics"].get("total_stock", 0) for x in analyzed), default=0),
+        "types": max((x["metrics"].get("type_count", 0) for x in analyzed), default=0),
+        "datasheet": max((x["metrics"].get("datasheet_ratio", 0) for x in analyzed), default=0),
+        "coupon_rate": max(((x.get("coupon_amount") or 0) / x.get("coupon_threshold")
+                            if x.get("coupon_threshold") else 0 for x in analyzed), default=0),
+    }
+    scored = [_score_and_strengths(x, maxes) for x in analyzed]
+    scored.sort(key=lambda x: -x["score"])
+    for i, x in enumerate(scored, 1):
+        x["rank"] = i
+    return scored
+
+
+def cached_analysis(brands: list[dict]) -> dict | None:
+    """读取 24h 落盘的分析缓存并按 brand_name 对齐 brand_id（不访问网络）；没有可用缓存返回 None。"""
     cached = _load_cache()
-    if cached and cached.get("recommended"):
-        # 品牌标识已升级为稳定 ID（lcsc_<id> / b_<hash>）：按 brand_name 把缓存里的
-        # 旧 brand_id 对齐到当前品牌列表；无法对应的条目丢弃（避免点推荐品牌选不中）。
-        id_by_name = {b.get("brand_name"): b.get("brand_id") for b in brands if b.get("brand_id")}
-        remapped = []
-        for rec in cached["recommended"]:
-            nid = id_by_name.get(rec.get("brand_name"))
-            if nid:
-                remapped.append({**rec, "brand_id": nid})
-        if remapped:
-            logger.info("品牌分析命中磁盘缓存（%d 个推荐品牌）", len(remapped))
-            return {
-                "recommended": remapped,
-                "total_analyzed": cached.get("total_analyzed", len(remapped)),
-            }
+    if not cached or not cached.get("recommended"):
+        return None
+    id_by_name = {b.get("brand_name"): b.get("brand_id") for b in brands if b.get("brand_id")}
+    remapped = []
+    for rec in cached["recommended"]:
+        nid = id_by_name.get(rec.get("brand_name"))
+        if nid:
+            remapped.append({**rec, "brand_id": nid})
+    if not remapped:
+        return None
+    return {
+        "recommended": remapped,
+        "total_analyzed": cached.get("total_analyzed", len(remapped)),
+        "built_at": cached.get("built_at"),
+    }
+
+
+def build_brand_analysis_from_cache(pick_brands: dict, brands: list[dict]) -> dict:
+    """用挑货缓存里的商品数据算品牌推荐（零网络请求）。
+
+    pick_brands: {brand_id: {"brand_name": ..., "products": [...]}}（pick.load_cache()["brands"]）。
+    没有商品缓存的品牌跳过；全部为空返回 {"recommended": [], "total_analyzed": 0}。
+    """
+    analyzed: list[dict] = []
+    for b in brands:
+        bid = b.get("brand_id")
+        entry = (pick_brands or {}).get(bid) or {}
+        products = entry.get("products") or []
+        if not products:
+            continue
+        item = dict(b)
+        item["metrics"] = metrics_from_products(products)
+        analyzed.append(item)
+    if not analyzed:
+        return {"recommended": [], "total_analyzed": 0}
+    scored = _rank_analyzed(analyzed)
+    return {"recommended": scored[:30], "total_analyzed": len(analyzed)}
+
+
+async def build_brand_analysis(scraper, brands: list[dict]) -> dict:
+    """全量分析（逐品牌采样第 1 页商品指标 → 评分 → 排序）。仅显式调用时才会访问网络；
+    /api/brands/recommended 默认走 cached_analysis / build_brand_analysis_from_cache（零网络）。"""
+    cached = cached_analysis(brands)
+    if cached:
+        logger.info("品牌分析命中磁盘缓存（%d 个推荐品牌）", len(cached["recommended"]))
+        return {"recommended": cached["recommended"], "total_analyzed": cached["total_analyzed"]}
 
     logger.info("开始品牌分析：共 %d 个品牌，逐品牌采样第 1 页商品指标", len(brands))
     analyzed = []
@@ -161,18 +253,7 @@ async def build_brand_analysis(scraper, brands: list[dict]) -> dict:
             out["aborted"] = aborted
         return out
 
-    # 全局最大值（用于归一化）
-    maxes = {
-        "sales": max((x["metrics"].get("recent_sales", 0) for x in analyzed), default=0),
-        "stock": max((x["metrics"].get("total_stock", 0) for x in analyzed), default=0),
-        "types": max((x["metrics"].get("type_count", 0) for x in analyzed), default=0),
-        "datasheet": max((x["metrics"].get("datasheet_ratio", 0) for x in analyzed), default=0),
-        "coupon_rate": max(((x.get("coupon_amount") or 0) / x.get("coupon_threshold")
-                            if x.get("coupon_threshold") else 0 for x in analyzed), default=0),
-    }
-
-    scored = [_score_and_strengths(x, maxes) for x in analyzed]
-    scored.sort(key=lambda x: -x["score"])
+    scored = _rank_analyzed(analyzed)
     top = scored[:30]
     logger.info("品牌分析完成: 有效%d个 失败%d个 返回Top%d", len(analyzed), failed, len(top))
 

@@ -28,9 +28,6 @@ def _reset_runtime():
     pick._CONFIG_MEM.update(days=None, ts=0.0)
     search.invalidate_index()
     main._brand_types_cache = None
-    main._brand_types_task = None
-    main._brand_types_progress = None
-    main._rec_fail.update(ts=0.0, payload=None)
     main._PICK_TASK.clear()
     main._COOKIE_TASKS.clear()
     # 并发信号量绑定首次等待时的事件循环；每个用例/客户端都是新 loop，这里重置为未绑定状态

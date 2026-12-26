@@ -1,13 +1,38 @@
-import { X, ExternalLink, FileText, Tag, Box, Truck } from "lucide-react";
+import { useEffect, useState } from "react";
+import { X, ExternalLink, FileText, Tag, Box, Truck, Loader2 } from "lucide-react";
 import type { Product } from "@/types";
 import ProductImage from "@/components/ProductImage";
 import { useAppStore } from "@/store/useAppStore";
+import { refreshProductDetail } from "@/lib/api";
 
 export default function ProductDetailModal() {
   const { detailProduct, setDetailProduct } = useAppStore();
+  // 点开商品 → 单独爬这一个商品的详情页（真实起订量 MOQ，只发 1 次请求；失败不影响展示缓存值）
+  const [detail, setDetail] = useState<{ loading: boolean; moq?: number; changed?: boolean; error?: string } | null>(null);
+
+  useEffect(() => {
+    if (!detailProduct) {
+      setDetail(null);
+      return;
+    }
+    let alive = true;
+    setDetail({ loading: true });
+    refreshProductDetail(detailProduct.product_id)
+      .then((r) => {
+        if (alive) setDetail({ loading: false, moq: r.moq, changed: r.changed });
+      })
+      .catch((e) => {
+        if (alive) setDetail({ loading: false, error: e instanceof Error ? e.message : "详情页抓取失败" });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [detailProduct]);
+
   if (!detailProduct) return null;
 
   const p = detailProduct;
+  const moq = detail?.moq ?? p.moq;
   const images = p.image_urls && p.image_urls.length ? p.image_urls : p.image_url ? [p.image_url] : [];
 
   return (
@@ -87,16 +112,34 @@ export default function ProductDetailModal() {
               </div>
               <div className="mt-1.5 flex items-baseline gap-2">
                 <span className="text-base font-semibold text-ink/60 font-mono">
-                  ¥{(p.price * p.moq).toFixed(4)}
+                  ¥{(p.price * moq).toFixed(4)}
                 </span>
                 <span className="text-xs text-ink/30">
-                  起购价（单价 × MOQ {p.moq}）
+                  起购价（单价 × MOQ {moq}）
                 </span>
+              </div>
+              <div className="mt-1.5 text-[11px] text-ink/40 flex items-center gap-1">
+                {detail?.loading && (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin text-orange-400" />
+                    正在单独抓取该商品详情页（真实起订量）...
+                  </>
+                )}
+                {detail && !detail.loading && !detail.error && (
+                  detail.changed ? (
+                    <span className="text-emerald-400/80">已从详情页更新起订量：MOQ {detail.moq}</span>
+                  ) : (
+                    <span>详情页起订量：MOQ {detail.moq}（与缓存一致）</span>
+                  )
+                )}
+                {detail && !detail.loading && detail.error && (
+                  <span className="text-amber-400/70">详情页未取到（{detail.error}），展示的是缓存值</span>
+                )}
               </div>
 
               <div className="mt-3 flex flex-wrap gap-2">
                 <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-surface/[0.04] border border-line/[0.08] text-xs text-ink/60">
-                  <Box className="w-3 h-3 text-ink/30" /> MOQ {p.moq}
+                  <Box className="w-3 h-3 text-ink/30" /> MOQ {moq}
                 </span>
                 <span
                   className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-xs ${

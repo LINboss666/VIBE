@@ -1,6 +1,8 @@
 import type {
   BrandsResponse,
   ProductsResponse,
+  RefreshProductsSummary,
+  ProductDetailRefresh,
   BrandDetail,
   RecommendedResponse,
   CalculateRequest,
@@ -79,6 +81,27 @@ export async function fetchProducts(
   return fetchJson<ProductsResponse>(
     `${BASE}/brands/${brandId}/products${buildQuery(params)}`
   );
+}
+
+/**
+ * 「更新商品」：重爬该品牌商品列表并与缓存对比新增/消失；已有商品不做 MOQ 增强，只有新增商品才增强 MOQ。
+ * 返回首页数据 + refresh 摘要（added_count / removed_count / enhanced_count …）。
+ */
+export async function refreshBrandProducts(
+  brandId: string,
+  params?: ProductQuery
+): Promise<ProductsResponse & { refresh: RefreshProductsSummary }> {
+  return fetchJson<ProductsResponse & { refresh: RefreshProductsSummary }>(
+    `${BASE}/brands/${brandId}/products/refresh${buildQuery(params)}`,
+    { method: "POST" }
+  );
+}
+
+/** 点开某个商品时单独爬这一个商品的详情页（提取真实起订量 MOQ，只发 1 次请求） */
+export async function refreshProductDetail(productId: string): Promise<ProductDetailRefresh> {
+  return fetchJson<ProductDetailRefresh>(`${BASE}/products/${encodeURIComponent(productId)}/detail-refresh`, {
+    method: "POST",
+  });
 }
 
 export async function fetchBrandDetail(
