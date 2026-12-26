@@ -9,7 +9,6 @@ import type {
   BrandTypesResponse,
   CookiesResponse,
   CookieStatus,
-  CookieExportTask,
   CookieValidateTask,
   CookieAcquireTask,
   PickTask,
@@ -108,29 +107,23 @@ export async function fetchCookieStatus(): Promise<CookieStatus> {
   return fetchJson<CookieStatus>(`${BASE}/cookies/status`);
 }
 
-export async function startCookieExport(): Promise<{ task_id: string }> {
-  return fetchJson<{ task_id: string }>(`${BASE}/cookies/export`, {
+/** 后端显式用 Chrome（其次 Edge）打开立创登录页的结果；fallback=true 表示退回系统默认浏览器 */
+export interface OpenLoginResult {
+  opened: boolean;
+  browser: string;
+  browser_label: string;
+  exe?: string;
+  fallback?: boolean;
+}
+
+/**
+ * 用 Chrome（其次 Edge）打开立创登录页 —— 后端直接启动 chrome.exe，不走 window.open()。
+ * 登录态从 Chrome 配置目录导出；若走系统默认浏览器（如 QQ 浏览器）登录，Chrome 的 Cookie 不会更新。
+ */
+export async function openLoginPage(): Promise<OpenLoginResult> {
+  return fetchJson<OpenLoginResult>(`${BASE}/cookies/open-login`, {
     method: "POST",
   });
-}
-
-export async function fetchCookieExport(
-  taskId: string
-): Promise<CookieExportTask> {
-  return fetchJson<CookieExportTask>(`${BASE}/cookies/export/${taskId}`);
-}
-
-/** 弹出立创商城登录窗口，等待用户登录后自动回写 cookies.json */
-export async function startCookieCapture(): Promise<{ task_id: string }> {
-  return fetchJson<{ task_id: string }>(`${BASE}/cookies/capture`, {
-    method: "POST",
-  });
-}
-
-export async function fetchCookieCapture(
-  taskId: string
-): Promise<CookieExportTask> {
-  return fetchJson<CookieExportTask>(`${BASE}/cookies/capture/${taskId}`);
 }
 
 /** 启动后台并行验证：静态有效期 + 动态探测立创商城会话 */

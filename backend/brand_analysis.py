@@ -29,6 +29,9 @@ W_COUPON = 20     # 优惠力度（券金额/门槛）
 # 优势标签判定阈值（相对该批采样数据的分布）
 ADVANTAGE_TOP_RATIO = 0.25
 
+# 连续多少个品牌采样被重定向到登录页就提前终止全量分析（登录态失效时避免空转整轮品牌）
+LOGIN_ABORT_STREAK = 3
+
 
 def _log1p_ratio(value: float, max_value: float) -> float:
     """log 平滑归一化到 0-1（处理销量/库存的偏斜分布）"""
@@ -127,9 +130,18 @@ async def build_brand_analysis(scraper, brands: list[dict]) -> dict:
     logger.info("开始品牌分析：共 %d 个品牌，逐品牌采样第 1 页商品指标", len(brands))
     analyzed = []
     failed = 0
+    aborted = None
     for i, b in enumerate(brands, 1):
         try:
             metrics = await scraper.fetch_brand_metrics(b["brand_name"])
+            if getattr(scraper, "_login_required_streak", 0) >= LOGIN_ABORT_STREAK:
+                # 连续多个品牌被重定向到登录页：登录态多半失效，提前收手（否则要白跑整轮 355 个品牌）
+                aborted = "login_required"
+                logger.warning(
+                    "品牌分析提前终止：连续 %d 个品牌采样被重定向到登录页（登录态可能已失效，请重新获取 Cookie）",
+                    getattr(scraper, "_login_required_streak", 0),
+                )
+                break
             if metrics.get("sample_count", 0) == 0:
                 failed += 1
                 continue
@@ -144,7 +156,10 @@ async def build_brand_analysis(scraper, brands: list[dict]) -> dict:
 
     if not analyzed:
         logger.warning("品牌分析无有效数据")
-        return {"recommended": [], "total_analyzed": 0}
+        out = {"recommended": [], "total_analyzed": 0}
+        if aborted:
+            out["aborted"] = aborted
+        return out
 
     # 全局最大值（用于归一化）
     maxes = {

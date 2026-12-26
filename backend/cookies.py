@@ -278,6 +278,22 @@ def export_cookies(
 # ===== 登录态验证与"弹出登录窗口→自动回写"流程 =====
 # 立创商城官方登录入口（passport.szlcsc.com 为登录界面）
 LCSC_PASSPORT_URL = "https://passport.szlcsc.com/"
+
+
+def open_login_page(url: str | None = None) -> dict:
+    """用 Chrome（其次 Edge）显式打开立创登录页 —— 不改系统默认浏览器。
+
+    登录态从 Chrome 配置目录导出（见 export_cookies），所以登录页必须开在 Chrome 里：
+    若走 window.open() → 系统默认浏览器（例如 QQ 浏览器），在那里登录不会更新 Chrome 的 Cookie，
+    随后导出的仍是旧登录态。返回 {"opened", "browser", "browser_label", "exe", "fallback"}。
+    """
+    from backend.browser_open import open_url
+
+    info = open_url(url or LCSC_PASSPORT_URL)
+    logger.info("登录页已打开: browser=%s fallback=%s exe=%s", info.get("browser"), info.get("fallback"), info.get("exe"))
+    return info
+
+
 # 立创登录票据 Cookie 名：JLC CAS 单点登录的 TGC（Ticket Granting Cookie）。
 # 任意登录方式（微信/手机/账号）成功都会下发 tgc，是判定"已登录立创"的权威依据。
 LOGIN_TICKET_NAME = "tgc"

@@ -146,6 +146,8 @@ _fetch_locks: dict[str, asyncio.Lock] = {}
 
 # ==================== 品牌类型分布（左侧品牌栏类型标签） ====================
 # 后台预热 + 24h 磁盘缓存 + 30min 内存缓存，避免首屏阻塞
+# 连续多少个品牌采样被重定向到登录页就提前终止（登录态失效时避免整轮 355 个品牌空转）
+_BRAND_SAMPLE_LOGIN_ABORT_STREAK = 3
 BRAND_TYPES_TTL = 1800
 BRAND_TYPES_CACHE_FILE = DATA_DIR / "brand_types.json"
 BRAND_TYPES_CACHE_TTL = 24 * 3600
@@ -234,11 +236,18 @@ async def _build_brand_types() -> dict:
         for i, b in enumerate(brands, 1):
             try:
                 types = await scraper.fetch_brand_types(b["brand_name"])
-                result.append({
-                    "brand_id": b["brand_id"],
-                    "brand_name": b["brand_name"],
-                    "types": types,
-                })
+                if getattr(scraper, "_login_required_streak", 0) >= _BRAND_SAMPLE_LOGIN_ABORT_STREAK:
+                    logger.warning(
+                        "品牌类型采样提前终止：连续 %d 个品牌被重定向到登录页（登录态可能已失效，请重新获取 Cookie）",
+                        getattr(scraper, "_login_required_streak", 0),
+                    )
+                    break
+                if types:  # 采样为空（未登录被重定向 / 无商品）不落盘空条目
+                    result.append({
+                        "brand_id": b["brand_id"],
+                        "brand_name": b["brand_name"],
+                        "types": types,
+                    })
             except Exception as e:
                 failed += 1
                 logger.debug("品牌类型采样失败 %s: %s", b.get("brand_name"), e)
@@ -834,7 +843,9 @@ async def get_recommended_brands():
             analysis = await build_brand_analysis(scraper, brands)
             recommended = analysis.get("recommended") or []
             if not recommended:
-                payload = {"recommended": [], "total_analyzed": 0, "built_at": None, "error": "分析无有效数据"}
+                err = ("登录态已失效（品牌采样连续被重定向到登录页），请重新获取 Cookie 后重试"
+                       if analysis.get("aborted") == "login_required" else "分析无有效数据")
+                payload = {"recommended": [], "total_analyzed": 0, "built_at": None, "error": err}
                 _rec_fail.update(ts=time.time(), payload=payload)
                 return payload
             result = {
@@ -1019,6 +1030,21 @@ async def get_cookies_status():
         "reason": result["reason"],
         "detail": result["detail"],
     }
+
+
+@app.post("/api/cookies/open-login")
+async def open_cookie_login_page():
+    """用 Chrome（其次 Edge）显式打开立创登录页（不依赖、也不修改系统默认浏览器）。
+
+    前端「获取Cookie」按钮改为调用本接口，而不是 window.open()：登录态从 Chrome 配置目录导出，
+    走系统默认浏览器（例如 QQ 浏览器）登录不会更新 Chrome 的 Cookie，导出仍是旧登录态。
+    """
+    try:
+        info = await asyncio.to_thread(backend.cookies.open_login_page)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("打开登录页失败: %s", e)
+        raise HTTPException(status_code=500, detail=f"打开登录页失败: {str(e)[:160]}") from None
+    return info
 
 
 @app.post("/api/cookies/validate")

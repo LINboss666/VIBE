@@ -17,18 +17,16 @@ import {
   fetchCookieValidate,
   startCookieAcquire,
   fetchCookieAcquire,
+  openLoginPage,
 } from "@/lib/api";
 import type { CookieValidateTask, CookieAcquireTask } from "@/types";
-
-/** 立创商城官方登录入口 */
-const PASSPORT_URL = "https://passport.szlcsc.com/";
 
 /**
  * 一键获取 Cookie（立创商城登录态）— 验证与获取并行
  *
  * 流程：打开面板 → 自动并行启动【登录态验证】后台任务
- *  → 点击"获取Cookie"跳转立创商城登录页（浏览器新标签）
- *  → 用户完成登录后回到 WEB 端点击"我已成功登录"
+ *  → 点击"获取Cookie"由后端用 Chrome 打开立创商城登录页（不走系统默认浏览器，避免登录到 QQ 浏览器等导不出登录态）
+ *  → 用户完成登录并关闭该 Chrome 窗口后，回到 WEB 端点击"我已成功登录"
  *  → 系统后台清除旧 Cookie 并获取最新登录态（备份→导出→原子替换，失败自动恢复）
  *
  * 验证任务与获取任务各自独立运行（各自 task_id、各自轮询、互不干扰），
@@ -63,6 +61,9 @@ export default function CookiePanel() {
   // 获取任务（用户确认登录后启动，与验证任务并行）
   const [acquirePhase, setAcquirePhase] = useState<AcquirePhase>("idle");
   const [acquireTask, setAcquireTask] = useState<CookieAcquireTask | null>(null);
+  // 登录页实际用哪个浏览器打开（后端显式启动 Chrome/Edge；fallback=退回系统默认浏览器）
+  const [loginBrowser, setLoginBrowser] = useState<{ label: string; fallback: boolean } | null>(null);
+  const [jumpError, setJumpError] = useState<string | null>(null);
   const aliveRef = useRef(true);
   const progressRef = useRef<HTMLDivElement>(null);
 
@@ -174,14 +175,29 @@ export default function CookiePanel() {
     setValidateTask(null);
     setAcquirePhase("idle");
     setAcquireTask(null);
+    setLoginBrowser(null);
+    setJumpError(null);
     // 自动启动并行验证任务（登录态有效期 + 动态会话探测）
     startValidate();
   };
 
-  /** 跳转立创商城登录页（浏览器新标签），等待用户完成登录 */
-  const handleJumpLogin = () => {
-    window.open(PASSPORT_URL, "_blank", "noopener");
-    setAcquirePhase("awaiting_login");
+  /**
+   * 打开立创商城登录页：由后端显式启动 Chrome（其次 Edge），不改系统默认浏览器。
+   * 不能用 window.open(PASSPORT_URL)：那会走系统默认浏览器（例如 QQ 浏览器），
+   * 在默认浏览器里登录不会更新 Chrome 的 Cookie，而登录态是从 Chrome 配置目录导出的。
+   */
+  const handleJumpLogin = async () => {
+    setJumpError(null);
+    try {
+      const r = await openLoginPage();
+      setLoginBrowser({
+        label: r.browser_label || (r.browser === "default" ? "系统默认浏览器" : r.browser),
+        fallback: r.fallback === true || r.browser === "default",
+      });
+      setAcquirePhase("awaiting_login");
+    } catch (err) {
+      setJumpError(err instanceof Error ? err.message : "打开登录页失败");
+    }
   };
 
   /** 用户确认已登录 → 系统清除旧 Cookie 并获取最新 */
@@ -286,9 +302,12 @@ export default function CookiePanel() {
         return (
           <div className="text-center py-4 space-y-3">
             {primaryButton}
-            <p className="text-xs text-ink/40">
-              点击后将在浏览器新标签页打开立创商城登录页，请完成账号登录
+            <p className="text-xs text-ink/40 leading-relaxed">
+              点击后将用 Chrome 打开立创商城登录页（不改系统默认浏览器）。
+              <br />
+              登录态从 Chrome 导出，所以登录页固定用 Chrome 打开
             </p>
+            {jumpError && <p className="text-xs text-red-400/90">打开登录页失败：{jumpError}</p>}
           </div>
         );
 
@@ -297,10 +316,15 @@ export default function CookiePanel() {
           <div className="text-center py-4 space-y-3">
             <div className="flex items-center justify-center gap-2 text-sm text-ink/85">
               <ExternalLink className="w-4 h-4 text-accent" />
-              已在浏览器打开立创商城登录页
+              已在 {loginBrowser?.label ?? "Chrome"} 打开立创商城登录页
             </div>
+            {loginBrowser?.fallback && (
+              <p className="text-xs text-amber-400/90 leading-relaxed">
+                本机没找到 Chrome / Edge，已退回系统默认浏览器：在那里登录无法导出登录态（登录态是从 Chrome 配置目录读取的），请安装 Chrome 后重试
+              </p>
+            )}
             <p className="text-xs text-ink/45 leading-relaxed">
-              请在浏览器新标签页中完成登录（如已关闭可
+              请在 {loginBrowser?.label ?? "Chrome"} 窗口中完成登录（如已关闭可
               <button
                 onClick={handleJumpLogin}
                 className="text-accent underline decoration-dotted underline-offset-2 hover:opacity-80 px-0.5"
@@ -308,8 +332,11 @@ export default function CookiePanel() {
                 重新打开
               </button>
               ）<br />
-              登录完成后回到本页面，点击下方按钮，系统将自动清除旧 Cookie 并获取最新登录态
+              <span className="text-amber-400/80">登录成功后请先关闭这个 Chrome 窗口</span>
+              （Cookie 导出要独占 Chrome 的配置目录，Chrome 开着会导出失败），<br />
+              然后回到本页面点击下方按钮，系统将自动清除旧 Cookie 并获取最新登录态
             </p>
+            {jumpError && <p className="text-xs text-red-400/90">打开登录页失败：{jumpError}</p>}
             <button
               onClick={handleConfirmLogin}
               className="inline-flex items-center gap-2 px-6 py-3 rounded-xl bg-gradient-to-r from-accent to-accent/60 text-white text-base font-semibold hover:opacity-90 active:scale-[0.98] transition-all shadow-lg shadow-accent/25"

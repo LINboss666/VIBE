@@ -23,7 +23,11 @@ _login_prompt_last_ts = 0.0
 
 
 def _maybe_open_login_page(url: str) -> None:
-    """搜索被重定向到登录页时，在默认浏览器打开登录页引导用户登录（带节流）"""
+    """搜索被重定向到登录页时，用 Chrome（其次 Edge）打开登录页引导用户登录（带节流）。
+
+    不用 webbrowser.open：那会走系统默认浏览器（如 QQ 浏览器），在默认浏览器里登录
+    不会更新 Chrome 的 Cookie，而登录态正是从 Chrome 配置目录导出的。
+    """
     global _login_prompt_last_ts
     # 仅处理登录页重定向（passport.jlc.com/login 等），避免误开其他页面
     if not url or "passport" not in url or "login" not in url:
@@ -33,13 +37,17 @@ def _maybe_open_login_page(url: str) -> None:
         return
     _login_prompt_last_ts = now
     try:
-        import webbrowser
-
-        webbrowser.open(url)
         from urllib.parse import urlsplit as _urlsplit
 
+        from backend.browser_open import open_url
+
+        info = open_url(url)
         _p = _urlsplit(url)
-        logger.info("搜索被重定向到登录页，已在浏览器打开登录页: %s", f"{_p.scheme}://{_p.netloc}{_p.path}")
+        logger.info(
+            "搜索被重定向到登录页，已用 %s 打开登录页: %s",
+            info.get("browser_label") or info.get("browser"),
+            f"{_p.scheme}://{_p.netloc}{_p.path}",
+        )
     except Exception as e:  # noqa: BLE001
         logger.warning("打开登录页失败: %s", e)
 
@@ -177,6 +185,10 @@ class LCSCScraper:
         self._cookie_file = cookie_file
         self._storage_state = load_cookies(cookie_file)
         self._has_login = False
+        # 连续多少个「品牌采样」被重定向到登录页（fetch_brand_metrics / fetch_brand_types 维护）：
+        # 上游的全量采样循环（品牌推荐分析、品牌类型分布）据此提前终止，避免登录态失效时
+        # 每个品牌白等一次重定向（355 个品牌 × ~11s ≈ 1 小时）还持续打站点。
+        self._login_required_streak = 0
         if self._storage_state:
             n = len(self._storage_state.get("cookies", []))
             self._has_login = has_login_cookies(self._storage_state.get("cookies", []))
@@ -720,6 +732,7 @@ class LCSCScraper:
     async def fetch_brand_metrics(self, brand_name: str, page_size: int = 30) -> dict:
         """轻量采样品牌第 1 页商品，聚合分析指标（用于品牌推荐评分，避免全量抓取）"""
         if not self._has_login:
+            self._login_required_streak += 1
             logger.warning("品牌指标采样需登录（跳过）: %s", brand_name)
             return {"sample_count": 0, "total_stock": 0, "max_stock": 0,
                     "recent_sales": 0, "type_count": 0, "datasheet_ratio": 0, "avg_price": 0}
@@ -733,7 +746,9 @@ class LCSCScraper:
             # 调整临时页大小（分页遍历按 countPage，采样只需第 1 页）
             try:
                 products, _ = await self._fetch_products_api(context, brand_name, 1, page_size)
+                self._login_required_streak = 0
             except LoginRequiredError:
+                self._login_required_streak += 1
                 logger.warning("品牌指标采样需登录（跳过）: %s", brand_name)
                 products = []
             total_stock = 0
@@ -768,6 +783,7 @@ class LCSCScraper:
     async def fetch_brand_types(self, brand_name: str) -> list[dict]:
         """采样品牌第 1 页商品，统计商品类型分布（top5，用于左侧品牌栏类型标签）"""
         if not self._has_login:
+            self._login_required_streak += 1
             logger.warning("品牌类型采样需登录（跳过）: %s", brand_name)
             return []
         browser = await self._ensure_browser()
@@ -781,7 +797,9 @@ class LCSCScraper:
             await asyncio.sleep(REQUEST_DELAY_SECONDS)
             try:
                 products, _ = await self._fetch_products_api(context, brand_name, 1, 30)
+                self._login_required_streak = 0
             except LoginRequiredError:
+                self._login_required_streak += 1
                 logger.warning("品牌类型采样需登录（跳过）: %s", brand_name)
                 products = []
             counts: dict[str, int] = {}
