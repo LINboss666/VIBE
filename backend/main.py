@@ -4,14 +4,17 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import backend.logger  # noqa: F401  初始化日志配置（控制台 + 文件）
 from backend.cache import cache
 from backend.paths import DATA_DIR, DIST_DIR
@@ -20,20 +23,111 @@ import backend.cookies
 import backend.pick
 import backend.search
 import backend.export_md
-from backend.calculator import calculate_best_combo, calculate_lowest_combo
+from backend.calculator import ComboInputError, solve_combo
 from backend.brand_analysis import build_brand_analysis
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="LCSC Sample Coupon Helper")
+# ==================== 本地访问边界（01） ====================
+# 本服务只面向本机：仅监听回环地址（见文件末尾 __main__ 与 backend/launcher.py），
+# 并在这里校验 Host 与 Origin，阻断 DNS rebinding 与跨站请求：
+#   - Host 必须是回环主机名（127.0.0.1 / localhost / ::1，或 VIBE_ALLOWED_HOSTS 配置的值）
+#   - 带 Origin 头的请求：Origin 必须是同源或本机回环源（如 vite 开发服务器 localhost:5173），
+#     否则 403；不带 Origin 的跨站浏览器请求（Sec-Fetch-Site 非 same-origin/none）同样 403
+#   - 同源 GET/POST 正常；curl 等非浏览器客户端（无 Origin、无 Sec-Fetch-Site）正常
+#   - 不添加任何 CORS 响应头（同源部署无需 CORS；开发期由 vite 代理转发为同源）
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_SAFE_FETCH_SITES = {"same-origin", "none"}
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+def _allowed_hostnames() -> set[str]:
+    extra = os.environ.get("VIBE_ALLOWED_HOSTS", "")
+    hosts = {h.strip().lower() for h in extra.split(",") if h.strip()}
+    return _LOOPBACK_HOSTS | hosts
+
+
+def _hostname_from_netloc(netloc: str) -> str:
+    try:
+        return (urlsplit("//" + (netloc or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    return hostname in _LOOPBACK_HOSTS or hostname.startswith("127.")
+
+
+class LocalAccessMiddleware:
+    """纯 ASGI 中间件：校验 Host / Origin / Sec-Fetch-Site（见上方说明）。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        host_header = headers.get("host", "")
+        hostname = _hostname_from_netloc(host_header) if host_header else ""
+        allowed = _allowed_hostnames()
+        if not hostname or not (_is_loopback_host(hostname) or hostname in allowed):
+            await self._reject(send, 400, "非法的 Host 头：本服务仅允许通过本机回环地址访问")
+            return
+        origin = headers.get("origin")
+        if origin is not None:
+            if origin == "null" or not self._origin_allowed(origin, host_header, allowed):
+                await self._reject(send, 403, "来源不被允许：仅接受同源或本机回环来源的请求")
+                return
+        elif scope.get("method", "GET").upper() in _UNSAFE_METHODS:
+            # 无 Origin 的状态变更请求：非浏览器客户端（curl 等）放行；
+            # 浏览器会带 Sec-Fetch-Site，跨站的直接拒绝。
+            site = (headers.get("sec-fetch-site") or "").lower()
+            if site and site not in _SAFE_FETCH_SITES:
+                await self._reject(send, 403, "来源不被允许：拒绝跨站的状态变更请求")
+                return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    def _origin_allowed(origin: str, host_header: str, allowed: set[str]) -> bool:
+        try:
+            parts = urlsplit(origin)
+        except ValueError:
+            return False
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return False
+        if parts.netloc.lower() == (host_header or "").lower():
+            return True  # 同源
+        hostname = (parts.hostname or "").lower()
+        if _is_loopback_host(hostname) or hostname in allowed:
+            return True  # 本机开发服务器（vite 代理）或显式允许的主机
+        return False
+
+    @staticmethod
+    async def _reject(send, status: int, detail: str) -> None:
+        body = json.dumps({"detail": detail}, ensure_ascii=False).encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"application/json; charset=utf-8"),
+                        (b"content-length", str(len(body)).encode("ascii"))],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    # 服务退出：只关闭本进程创建的浏览器资源
+    try:
+        await scraper.close()
+    except Exception:  # noqa: BLE001
+        logger.warning("退出时关闭爬虫浏览器失败（忽略）")
+
+
+app = FastAPI(title="LCSC Sample Coupon Helper", lifespan=_lifespan)
+app.add_middleware(LocalAccessMiddleware)
 
 # 北京时间时区
 CST = timezone(timedelta(hours=8))
@@ -159,21 +253,44 @@ async def _build_brand_types() -> dict:
     return {"brands": result, "ready": True}
 
 
+def _remap_brand_types(entries: list, brands: list[dict] | None) -> list:
+    """把品牌类型分布里的 brand_id 对齐到当前品牌列表（按 brand_name 映射）。
+
+    旧缓存可能带旧序号 brand_N；对不上当前品牌的条目丢弃，避免前端标签错位。
+    """
+    if not brands:
+        return list(entries or [])
+    id_by_name = {b.get("brand_name"): b.get("brand_id") for b in brands if b.get("brand_id")}
+    out = []
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        nid = id_by_name.get(e.get("brand_name"))
+        if nid:
+            out.append({**e, "brand_id": nid})
+    return out
+
+
 @app.get("/api/brands/types")
 async def get_brand_types():
-    """获取各品牌商品类型分布（后台预热 + 24h 缓存；未就绪返回 ready=false，前端轮询）"""
+    """获取各品牌商品类型分布（后台预热 + 24h 磁盘缓存 + 30min 内存缓存；未就绪返回 ready=false，前端轮询）"""
     global _brand_types_cache, _brand_types_task, _brand_types_progress
     async with _brand_types_lock:
+        brands_data = cache.get("brands") or {}
+        brands = brands_data.get("brands") or []
+        # 内存缓存：30 分钟 TTL（BRAND_TYPES_TTL）
+        if _brand_types_cache and (time.time() - float(_brand_types_cache.get("built_at") or 0)) < BRAND_TYPES_TTL:
+            return {"brands": _remap_brand_types(_brand_types_cache.get("brands", []), brands), "ready": True}
         if _brand_types_cache:
-            return {"brands": _brand_types_cache.get("brands", []), "ready": True}
+            _brand_types_cache = None  # 内存缓存过期：下面从磁盘（24h）重载或重新采样
         if _brand_types_task is not None and not _brand_types_task.done():
             # 采样进行中：返回已完成品牌的增量数据，前端继续轮询直至 ready
             progress = _brand_types_progress or []
-            return {"brands": progress, "ready": False}
+            return {"brands": _remap_brand_types(progress, brands), "ready": False}
         disk = _load_brand_types_file()
         if disk:
             _brand_types_cache = disk
-            return {"brands": disk.get("brands", []), "ready": True}
+            return {"brands": _remap_brand_types(disk.get("brands", []), brands), "ready": True}
         logger.info("启动品牌类型分布后台预热")
         _brand_types_task = asyncio.create_task(_build_brand_types())
         return {"brands": [], "ready": False}
@@ -373,54 +490,184 @@ async def get_products(
         raise HTTPException(status_code=503, detail=f"商品数据爬取失败（{brand_name}），请稍后重试")
 
 
+class PriceTierInput(BaseModel):
+    start: int = Field(ge=1, le=10 ** 7)
+    price: float = Field(gt=0, le=1e7, allow_inf_nan=False)
+
+
 class ProductInput(BaseModel):
-    product_id: str
-    price: float
-    moq: int = 1
-    stock: int = 9999
-    product_url: str = ""
+    product_id: str = Field(min_length=1, max_length=128)
+    product_name: str = Field(default="", max_length=300)
+    price: float = Field(gt=0, le=1e7, allow_inf_nan=False)
+    moq: int = Field(default=1, ge=1, le=10 ** 7)
+    step: int = Field(default=1, ge=1, le=10 ** 7)  # 购买步长：可买数量 = moq + k*step
+    stock: int | None = Field(default=None, ge=0, le=10 ** 9)  # None = 库存未知（结果标注估算）
+    price_tiers: list[PriceTierInput] | None = None
+    product_url: str = Field(default="", max_length=500)
+    brand_name: str = Field(default="", max_length=100)
 
 
 class CalculateRequest(BaseModel):
-    products: list[ProductInput]
-    threshold: float
-    coupon_amount: float = 0
+    products: list[ProductInput] = Field(min_length=1, max_length=500)
+    # 方式一（推荐）：按真实优惠券计算（coupon_id 来自 /api/brands 的 coupons[*].coupon_id）
+    coupon_id: str | None = Field(default=None, max_length=128)
+    # 方式二（手动门槛，兼容旧调用）：threshold 必填；coupon_amount 省略表示优惠未知（只给估算）
+    threshold: float | None = Field(default=None, gt=0, le=1e7, allow_inf_nan=False)
+    coupon_amount: float | None = Field(default=None, ge=0, le=1e7, allow_inf_nan=False)
+
+
+# 计算并发上限：同时最多 2 个 CPU 计算任务，超出立刻 429（避免占满线程池 / 长时间占用）
+_CALC_SEMAPHORE = asyncio.Semaphore(2)
+
+
+def _find_coupon(coupon_id: str) -> dict | None:
+    """按 coupon_id 在当前券数据里查券（先查品牌聚合的 coupons，再兜底查 coupons_all）。"""
+    cid = (coupon_id or "").strip()
+    if not cid:
+        return None
+    brands_data = cache.get("brands") or {}
+    for b in brands_data.get("brands") or []:
+        for c in b.get("coupons") or []:
+            if str(c.get("coupon_id")) == cid:
+                return {**c, "brand_name": c.get("brand_name") or b.get("brand_name") or ""}
+    coupons_all = cache.get("coupons_all") or {}
+    for c in coupons_all.get("coupons") or []:
+        if str(c.get("coupon_id")) == cid:
+            brand = str(c.get("brand_name") or "").strip()
+            if not brand:
+                return None
+            catalog_names = str(c.get("catalog_names") or "").strip()
+            return {
+                "coupon_id": cid,
+                "coupon_name": c.get("coupon_name") or "",
+                "amount": float(c.get("coupon_amount") or 0),
+                "threshold": float(c.get("min_order_money") or 0),
+                "brand_name": brand,
+                "brand_names_raw": c.get("brand_names_raw") or "",
+                "brand_ids": c.get("brand_ids") or "",
+                "catalog_names": catalog_names,
+                "catalog_ids": c.get("catalog_ids") or "",
+                "target_url": c.get("target_url") or "",
+                "scope": "brand" if not catalog_names else "brand+catalog",
+            }
+    return None
+
+
+def _norm_brand(s: str) -> str:
+    return re.sub(r"\s+", "", (s or "")).casefold()
 
 
 @app.post("/api/calculate")
 async def calculate(req: CalculateRequest):
-    """凑单计算"""
-    try:
-        # 转换为 dict 格式供计算器使用
-        products = [p.model_dump() for p in req.products]
-        logger.info("凑单请求: %d 件商品 门槛¥%.2f 优惠¥%.2f",
-                    len(products), req.threshold, req.coupon_amount)
+    """凑单计算：优先按真实优惠券（coupon_id）；也支持手动门槛（threshold）。
 
-        combo = calculate_lowest_combo(products, req.threshold)
-        if not combo:
-            logger.info("最低成本凑单无解，切换回溯算法")
-            combo = calculate_best_combo(products, req.threshold)
+    - 券模式：门槛/减免取自服务端券数据（不信任客户端金额）；只计入券适用品牌内的商品，
+      范围外商品放进 excluded_products 且不计入门槛；
+    - 金额口径：total_price 商品总价 / excess_amount 超门槛金额 /
+      discount_amount 实际减免 / payable 券后应付；未知优惠时 discount_amount、payable 为 null；
+    - 计算在线程池执行并限制并发，预算耗尽返回近似解（approximate=true）。
+    """
+    # ---------- 1) 解析门槛与优惠 ----------
+    coupon = None
+    if req.coupon_id:
+        coupon = _find_coupon(req.coupon_id)
+        if coupon is None:
+            raise HTTPException(status_code=404, detail="优惠券不存在或已过期，请刷新券列表后重试")
+        try:
+            threshold = float(coupon["threshold"])
+            amount: float | None = float(coupon["amount"])
+        except (KeyError, TypeError, ValueError):
+            raise HTTPException(status_code=422, detail="优惠券数据不完整，无法计算") from None
+        if threshold <= 0:
+            raise HTTPException(status_code=422, detail="该优惠券门槛无效，无法计算")
+        mode = "coupon"
+    elif req.threshold is not None:
+        threshold = float(req.threshold)
+        amount = float(req.coupon_amount) if req.coupon_amount is not None else None
+        mode = "manual"
+    else:
+        raise HTTPException(status_code=422, detail="缺少计算条件：请提供 coupon_id（推荐）或 threshold")
 
-        total_price = round(sum(item["subtotal"] for item in combo), 2) if combo else 0
-        logger.info("凑单结果: %d件商品 总价¥%.2f 达标=%s", len(combo), total_price,
-                    total_price >= req.threshold if combo else False)
+    # ---------- 2) 券适用范围过滤（范围外商品不计入门槛） ----------
+    products = [p.model_dump() for p in req.products]
+    excluded_products: list[dict] = []
+    if mode == "coupon":
+        scope_brand = _norm_brand(coupon.get("brand_name") or "")
+        eligible = []
+        for p in products:
+            pb = _norm_brand(p.get("brand_name") or "")
+            if not pb:
+                excluded_products.append({"product_id": p.get("product_id"), "reason": "商品缺少品牌信息，无法确认券适用范围"})
+                continue
+            if scope_brand and pb != scope_brand:
+                excluded_products.append({"product_id": p.get("product_id"), "reason": f"不在券适用品牌「{coupon.get('brand_name')}」内"})
+                continue
+            eligible.append(p)
+        products = eligible
 
-        return {
-            "combinations": [
-                {
-                    "items": combo,
-                    "total_price": total_price,
-                    "saved_amount": round(req.coupon_amount, 2) if req.coupon_amount else round(total_price - req.threshold, 2),
-                    "meet_threshold": total_price >= req.threshold if combo else False,
-                }
-            ],
-            "best_combination": 0 if combo else -1,
-            "threshold": req.threshold,
-            "coupon_amount": req.coupon_amount,
+    if not products:
+        raise HTTPException(status_code=422, detail="没有可参与计算的有效商品（均不在券适用范围内）")
+
+    # ---------- 3) 计算（线程池 + 并发上限，不阻塞事件循环） ----------
+    if _CALC_SEMAPHORE.locked():
+        raise HTTPException(status_code=429, detail="凑单计算繁忙，请稍后重试")
+    async with _CALC_SEMAPHORE:
+        try:
+            res = await asyncio.to_thread(solve_combo, products, threshold)
+        except ComboInputError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+        except Exception:  # noqa: BLE001
+            logger.exception("凑单计算异常")
+            raise HTTPException(status_code=500, detail="凑单计算异常，请查看服务日志") from None
+
+    # ---------- 4) 金额口径 ----------
+    thr_d = Decimal(str(threshold)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    total_d = Decimal(str(res.get("total_price") or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    # 舍入一致性：solve_combo 内部已对"分位小计合计不足门槛"做了抬高 1 分重算兜底（见 calculator.solve_combo）。
+    meet = res["status"] in ("optimal", "timeout") and bool(res.get("items")) and total_d >= thr_d
+    excess_d = (total_d - thr_d) if meet else Decimal("0.00")
+    discount_d: Decimal | None = None
+    if meet and amount is not None:
+        discount_d = min(Decimal(str(amount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), total_d)
+    payable_d = (total_d - discount_d) if (discount_d is not None and meet) else None
+
+    combo = None
+    if meet:
+        combo = {
+            "items": res["items"],
+            "total_price": float(total_d),
+            "excess_amount": float(excess_d),
+            "discount_amount": float(discount_d) if discount_d is not None else None,
+            "payable": float(payable_d) if payable_d is not None else None,
+            "meet_threshold": True,
+            "estimated": bool(res.get("approximate")),
         }
-    except Exception as e:
-        logger.error("凑单计算异常: %s", e, exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+    resp = {
+        "mode": mode,
+        "status": res["status"],
+        "combinations": [combo] if combo else [],
+        "best_combination": 0 if combo else -1,
+        "threshold": float(thr_d),
+        "coupon_amount": float(amount) if amount is not None else None,
+        "discount_known": amount is not None,
+        "coupon": {
+            "coupon_id": coupon.get("coupon_id"), "coupon_name": coupon.get("coupon_name"),
+            "brand_name": coupon.get("brand_name"), "threshold": float(thr_d),
+            "amount": float(amount) if amount is not None else None,
+            "scope": coupon.get("scope", "brand"), "catalog_names": coupon.get("catalog_names") or "",
+        } if coupon else None,
+        "excluded_products": excluded_products + [
+            {"product_id": x.get("product_id"), "reason": x.get("reason")} for x in res.get("excluded") or []
+        ],
+        "eligible_count": len(products),
+        "proven_infeasible": bool(res.get("proven_infeasible")),
+        "approximate": bool(res.get("approximate")),
+        "message": res.get("message") or "",
+        "elapsed_ms": res.get("elapsed_ms"),
+    }
+    logger.info("凑单计算: mode=%s 商品%d件 门槛¥%.2f 状态=%s 总价¥%.2f 耗时%.1fms",
+                mode, len(products), threshold, res["status"], float(total_d), float(res.get("elapsed_ms") or 0))
+    return resp
 
 
 @app.get("/api/brands/{brand_id}/detail")
@@ -505,13 +752,20 @@ async def get_brand_detail(brand_id: str):
     return result
 
 
+# 推荐分析失败/空结果的短期负面缓存（60s）：避免一次失败后每个请求都再跑 2-3 分钟全量采样
+_REC_FAIL_TTL = 60.0
+_rec_fail: dict = {"ts": 0.0, "payload": None}
+
+
 @app.get("/api/brands/recommended")
 async def get_recommended_brands():
     """品牌推荐：基于近期销量/库存/品类/文档/优惠加权评分，返回 Top 推荐品牌
-    分析结果落盘缓存（24h），首次计算约 2-3 分钟"""
+    分析结果落盘缓存（24h），首次计算约 2-3 分钟；失败/空结果做 60s 短期负面缓存"""
     cached = cache.get("brands_recommended")
     if cached:
         return cached
+    if _rec_fail["payload"] is not None and time.time() - _rec_fail["ts"] < _REC_FAIL_TTL:
+        return _rec_fail["payload"]
 
     # 品牌列表（复用缓存，避免重复爬取）
     brands_data = cache.get("brands")
@@ -528,7 +782,9 @@ async def get_recommended_brands():
             analysis = await build_brand_analysis(scraper, brands)
             recommended = analysis.get("recommended") or []
             if not recommended:
-                return {"recommended": [], "total_analyzed": 0, "built_at": None, "error": "分析无有效数据"}
+                payload = {"recommended": [], "total_analyzed": 0, "built_at": None, "error": "分析无有效数据"}
+                _rec_fail.update(ts=time.time(), payload=payload)
+                return payload
             result = {
                 "recommended": recommended[:30],
                 "total_analyzed": analysis.get("total_analyzed", len(recommended)),
@@ -539,7 +795,7 @@ async def get_recommended_brands():
             return result
         except Exception as e:
             logger.error("品牌分析异常: %s", e, exc_info=True)
-            raise HTTPException(status_code=500, detail=str(e))
+            raise HTTPException(status_code=500, detail="品牌分析失败，请稍后重试")
 
 
 @app.get("/api/coupons")
@@ -561,7 +817,8 @@ async def get_coupons():
     except Exception as e:
         logger.error("全量优惠券爬取异常: %s", e, exc_info=True)
 
-    empty = {
+    # 失败不写入缓存（避免一次失败导致后续 5 分钟都返回空）；返回 source=error 供前端区分
+    return {
         "coupons": [],
         "partitions": [],
         "total_count": 0,
@@ -569,8 +826,6 @@ async def get_coupons():
         "pages_scanned": 0,
         "source": "error",
     }
-    cache.set("coupons_all", empty)
-    return empty
 
 
 @app.post("/api/refresh")
@@ -588,36 +843,29 @@ async def health():
 
 @app.get("/api/cookies")
 async def get_cookies(request: Request):
-    """获取 Cookie 信息：
-    - 当前站点：浏览器随请求携带的 Cookie（含 HttpOnly，仅名称/值）
-    - 登录态：cookies.json（Playwright storage_state，含完整属性：域名/路径/过期/HttpOnly/Secure）
+    """Cookie 状态查询（01）：只返回界面需要的元信息与时间，绝不返回 Cookie 值。
+
+    - jar：cookies.json（Playwright storage_state）中各 Cookie 的名称/域/路径/过期/属性
+    - request_count：当前请求携带的 Cookie 数量（仅计数）
     """
-    # 当前站点 Cookie：FastAPI 可读到请求头中的 Cookie（含 HttpOnly，但无属性信息）
-    request_cookies = [
-        {"name": k, "value": v, "source": "current"}
-        for k, v in request.cookies.items()
-    ]
-    # 登录态 Cookie：从 cookies.json 读取完整属性
     jar = backend.cookies.load_cookies()
     jar_cookies: list[dict] = []
     if jar:
         for c in jar.get("cookies", []):
-            jar_cookies.append(
-                {
-                    "name": c.get("name", ""),
-                    "value": c.get("value", ""),
-                    "domain": c.get("domain", ""),
-                    "path": c.get("path", ""),
-                    "expires": c.get("expires"),
-                    "secure": bool(c.get("secure", False)),
-                    "httpOnly": bool(c.get("httpOnly", False)),
-                    "source": "jar",
-                }
-            )
+            expires = c.get("expires")
+            jar_cookies.append({
+                "name": c.get("name", ""),
+                "domain": c.get("domain", ""),
+                "path": c.get("path", ""),
+                "expires": expires if isinstance(expires, (int, float)) else None,
+                "secure": bool(c.get("secure", False)),
+                "httpOnly": bool(c.get("httpOnly", False)),
+                "source": "jar",
+            })
     return {
-        "cookies": jar_cookies + request_cookies,
+        "cookies": jar_cookies,
         "jar_count": len(jar_cookies),
-        "request_count": len(request_cookies),
+        "request_count": len(request.cookies),
         "jar_file_exists": jar is not None,
     }
 
@@ -798,6 +1046,9 @@ def _empty_pick_task() -> dict:
         "last_heartbeat": None,
         "summary": None,
         "error": None,
+        "login_required": False,
+        "login_message": None,
+        "interrupted_brand": None,
     }
 
 
@@ -873,8 +1124,16 @@ async def stop_pick():
 
 @app.post("/api/pick/clear")
 async def clear_pick_cache():
-    """清除全部挑货缓存（磁盘文件 + 内存缓存），下次挑货全量重爬"""
-    cleared = backend.pick.clear_cache()
+    """清除全部挑货缓存（磁盘文件 + 内存缓存 + 搜索索引），下次挑货全量重爬。
+
+    挑货任务运行中禁止清理（返回 409）：否则任务手里的旧数据会在下一次落盘时把
+    缓存又写回去（"清空后复活"）。请先停止挑货并等待任务退出后再清理。
+    """
+    with _PICK_LOCK:
+        if _PICK_TASK.get("status") == "running":
+            raise HTTPException(status_code=409, detail="挑货任务正在运行，请先点击「停止挑货」并等待任务退出后再清理缓存")
+        cleared = backend.pick.clear_cache()
+        backend.search.invalidate_index()
     return {"cleared_brands": cleared}
 
 
@@ -1023,43 +1282,89 @@ class ExportMarkdownRequest(BaseModel):
     gap_max: str = ""
 
 
+# 这些字段只是排序/展示默认值，不代表"筛选"——仅出现它们时仍按全量导出
+_EXPORT_NON_FILTER_DEFAULTS = {"sort": "relevance"}
+
+
+def _export_filters(req: "ExportMarkdownRequest | None") -> dict:
+    """从请求体中提取真正的筛选条件。
+
+    过滤掉空值以及默认排序（relevance）——它们不是筛选条件。
+    返回空 dict 表示"全量导出"。
+    """
+    if req is None:
+        return {}
+    params = req.model_dump()  # Pydantic v2：model_dump（不再用已弃用的 dict()）
+    filters: dict = {}
+    for k, v in params.items():
+        if v is None or v == "":
+            continue
+        if k in _EXPORT_NON_FILTER_DEFAULTS and v == _EXPORT_NON_FILTER_DEFAULTS[k]:
+            continue
+        filters[k] = v
+    return filters
+
+
 @app.post("/api/export/markdown")
 async def export_markdown(req: ExportMarkdownRequest | None = None):
-    """将缓存商品库导出为 .md 文件：携带筛选参数时导出筛选结果，否则导出全量"""
+    """导出 .md：无请求体 / 空对象 / 仅默认排序 → 全量导出；带任一真实筛选条件 → 导出全部匹配页。
+
+    - 全量：收集挑货缓存里的全部商品（按 product_id 去重）；
+    - 筛选：对 /api/search 的全部匹配页翻页收集，再按 product_id 去重，保证不漏页不重复。
+    """
     try:
-        params = req.dict() if req else {}
-        active = {k: v for k, v in params.items() if v not in ("", None)}
-        if active:
+        filters = _export_filters(req)
+        if filters:
             products: list[dict] = []
+            seen_ids: set[str] = set()
             page = 1
             while True:
-                r = backend.search.search(**active, page=page, page_size=MAX_PAGE_SIZE)
-                products.extend(r["products"])
+                r = backend.search.search(**filters, page=page, page_size=MAX_PAGE_SIZE)
+                for p in r["products"]:
+                    pid = str(p.get("product_id") or "")
+                    if pid and pid in seen_ids:
+                        continue
+                    if pid:
+                        seen_ids.add(pid)
+                    products.append(p)
                 if page >= r["total_pages"] or not r["products"]:
                     break
                 page += 1
             title = f"立创商城元器件搜索结果导出（{len(products)} 件）"
+            scope = "filtered"
         else:
-            products = collect_all_products()
+            raw_products = collect_all_products()
+            products = []
+            seen_ids = set()
+            for p in raw_products:
+                pid = str(p.get("product_id") or "")
+                if pid and pid in seen_ids:
+                    continue
+                if pid:
+                    seen_ids.add(pid)
+                products.append(p)
             title = "立创商城元器件库导出"
+            scope = "full"
         coupon_map = await _ensure_coupon_map()
         md = build_markdown(products, coupon_map, title)
         _EXPORT_DIR.mkdir(parents=True, exist_ok=True)
-        fname = f"元器件库_{datetime.now(CST).strftime('%Y%m%d_%H%M%S')}.md"
+        fname = f"元器件库_{datetime.now(CST).strftime('%Y%m%d_%H%M%S_%f')}.md"
         path = _EXPORT_DIR / fname
         path.write_text(md, encoding="utf-8")
-        logger.info("导出成功: %s (%d 件, %.1f KB)", fname, len(products), len(md.encode("utf-8")) / 1024)
+        logger.info("导出成功: %s (%s %d 件, %.1f KB)", fname, scope, len(products), len(md.encode("utf-8")) / 1024)
         return {
             "filename": fname,
             "download_url": f"/api/export/download/{fname}",
             "count": len(products),
             "size": len(md.encode("utf-8")),
+            "scope": scope,
+            "filters": filters,
         }
     except HTTPException:
         raise
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.exception("导出失败")
-        raise HTTPException(status_code=500, detail=f"导出失败: {e}")
+        raise HTTPException(status_code=500, detail="导出失败，请查看服务日志")
 
 
 async def _ensure_coupon_map() -> dict:
@@ -1085,7 +1390,7 @@ async def export_full():
         all_products = collect_all_products()
         coupon_map = await _ensure_coupon_map()
         md = build_full_markdown(all_products, coupon_map, "立创商城全站商品数据")
-        fname = f"全站数据_{datetime.now(CST).strftime('%Y%m%d_%H%M%S')}.md"
+        fname = f"全站数据_{datetime.now(CST).strftime('%Y%m%d_%H%M%S_%f')}.md"
         path = _EXPORT_DIR / fname
         path.write_text(md, encoding="utf-8")
         brand_count = len({p.get("brand_name", "") for p in all_products})
@@ -1099,9 +1404,9 @@ async def export_full():
         }
     except HTTPException:
         raise
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         logger.exception("全站导出失败")
-        raise HTTPException(status_code=500, detail=f"全站导出失败: {e}")
+        raise HTTPException(status_code=500, detail="全站导出失败，请查看服务日志")
 
 
 def _get_brand_data() -> list[dict]:
@@ -1161,6 +1466,22 @@ async def export_download(filename: str):
     return FileResponse(path, media_type="text/markdown; charset=utf-8", filename=filename)
 
 
+def _safe_dist_file(root: Path, full_path: str) -> Path | None:
+    """把请求路径解析成 dist 目录内的真实文件；越界（目录穿越）或不存在返回 None。
+
+    仅当 resolve() 后的路径仍严格位于 root 之内才返回（root 本身不算）。
+    """
+    if not full_path:
+        return None
+    try:
+        candidate = (root / full_path).resolve()
+    except (OSError, ValueError):
+        return None
+    if candidate.is_file() and root in candidate.parents:
+        return candidate
+    return None
+
+
 # ===== 单服务托管前端（方案四）：http://127.0.0.1:8000 同时提供页面与 API =====
 # 冻结模式（exe）下 DIST_DIR 指向打包解压出的只读前端资源
 FRONTEND_DIST = DIST_DIR
@@ -1168,23 +1489,30 @@ FRONTEND_DIST = DIST_DIR
 if FRONTEND_DIST.is_dir():
     from fastapi.staticfiles import StaticFiles
 
+    _DIST_ROOT = FRONTEND_DIST.resolve()
+
     # 静态资源（JS/CSS 等）；API 路由均已在上方注册，最后挂载不影响 /api
     app.mount(
         "/assets",
-        StaticFiles(directory=FRONTEND_DIST / "assets"),
+        StaticFiles(directory=_DIST_ROOT / "assets"),
         name="assets",
     )
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_frontend(full_path: str):
-        """SPA 回退：已存在的静态文件直接返回，其余路径返回 index.html"""
-        if full_path.startswith("api"):
+        """SPA 回退：仅当解析后的文件仍位于 dist 目录内才直接返回，其余路径返回 index.html。
+
+        防目录穿越（01）：诸如 /..%2fcookies.json 会被还原成 ../cookies.json，
+        这里 resolve() 后校验必须仍在 dist 根目录之内，否则按 SPA 深链接回退到 index.html。
+        """
+        if full_path == "api" or full_path.startswith("api/"):
             # 未匹配到的 API 路径保持 404 语义
             raise HTTPException(status_code=404, detail="Not Found")
-        candidate = FRONTEND_DIST / full_path
-        if full_path and candidate.is_file():
-            return FileResponse(candidate)
-        return FileResponse(FRONTEND_DIST / "index.html")
+        root = FRONTEND_DIST.resolve()
+        target = _safe_dist_file(root, full_path)
+        if target is not None:
+            return FileResponse(target)
+        return FileResponse(root / "index.html")
 else:
     logger.warning("未找到前端构建产物 dist/，仅提供 API（请先执行 npm run build）")
 

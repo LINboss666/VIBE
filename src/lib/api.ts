@@ -240,6 +240,9 @@ export interface ExportMarkdownResult {
   download_url: string;
   count: number;
   size: number;
+  /** full=全量导出；filtered=按筛选条件导出全部匹配页 */
+  scope: "full" | "filtered";
+  filters: Record<string, string>;
 }
 
 /** 将缓存商品库导出为 .md：携带筛选参数时导出筛选结果，否则导出全量 */

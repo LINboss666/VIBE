@@ -1,10 +1,27 @@
+export interface BrandCouponItem {
+  coupon_id: string;
+  coupon_name: string;
+  /** 券面减免金额（元） */
+  amount: number;
+  /** 使用门槛（元） */
+  threshold: number;
+  brand_name: string;
+  catalog_names?: string;
+  /** 适用范围：brand=仅限该品牌；brand+catalog=品牌+指定品类（品类以商城为准，具体以结算页为准） */
+  scope?: "brand" | "brand+catalog" | string;
+}
+
 export interface BrandCoupon {
   brand_id: string;
   brand_name: string;
   brand_logo?: string;
   brand_intro?: string;
+  /** 代表券（该品牌金额最大的一张，兼容旧字段）；完整券列表见 coupons */
   coupon_amount: number;
   coupon_threshold: number;
+  coupon_count?: number;
+  /** 该品牌下全部样品券（同品牌可同时存在 满16减15 / 满50减30 等多张） */
+  coupons?: BrandCouponItem[];
   product_count: number;
 }
 
@@ -121,20 +138,55 @@ export interface ComboItem {
   quantity: number;
   subtotal: number;
   product_url?: string;
+  /** 库存未知时的估算标注 */
+  estimated?: boolean;
 }
 
 export interface ComboCombination {
   items: ComboItem[];
+  /** 商品总价 */
   total_price: number;
-  saved_amount: number;
+  /** 超门槛金额（= 总价 - 门槛，未达标为 0） */
+  excess_amount: number;
+  /** 实际减免（min(券额, 总价)）；优惠未知时为 null */
+  discount_amount: number | null;
+  /** 券后应付（= 总价 - 减免）；优惠未知时为 null */
+  payable: number | null;
   meet_threshold: boolean;
+  /** 预算耗尽时的近似解 */
+  estimated?: boolean;
+}
+
+export interface CalculateCouponInfo {
+  coupon_id: string;
+  coupon_name: string;
+  brand_name: string;
+  threshold: number;
+  amount: number | null;
+  scope: string;
+  catalog_names: string;
+}
+
+export interface ExcludedProduct {
+  product_id: string;
+  reason: string;
 }
 
 export interface CalculateResponse {
+  mode: "coupon" | "manual";
+  status: "optimal" | "infeasible" | "timeout" | "too_large";
   combinations: ComboCombination[];
   best_combination: number;
   threshold: number;
-  coupon_amount: number;
+  coupon_amount: number | null;
+  discount_known: boolean;
+  coupon: CalculateCouponInfo | null;
+  excluded_products: ExcludedProduct[];
+  eligible_count: number;
+  proven_infeasible: boolean;
+  approximate: boolean;
+  message: string;
+  elapsed_ms: number | null;
 }
 
 export interface Coupon {
@@ -173,27 +225,41 @@ export interface CouponsResponse {
   last_updated: string;
 }
 
+export interface CalculateProductInput {
+  product_id: string;
+  product_name?: string;
+  /** 单价（元，> 0） */
+  price: number;
+  /** 最小起订量（>= 1） */
+  moq?: number;
+  /** 购买步长：可买数量 = moq + k*step（默认 1） */
+  step?: number;
+  /** 库存；null/省略 = 未知（结果标注估算） */
+  stock?: number | null;
+  price_tiers?: PriceTier[];
+  product_url?: string;
+  brand_name?: string;
+}
+
 export interface CalculateRequest {
-  products: {
-    product_id: string;
-    price: number;
-    moq: number;
-    stock: number;
-  }[];
-  threshold: number;
-  coupon_amount: number;
+  products: CalculateProductInput[];
+  /** 方式一（推荐）：按真实优惠券计算 */
+  coupon_id?: string;
+  /** 方式二：手动门槛（兼容旧调用） */
+  threshold?: number;
+  /** 手动门槛下的券额；省略表示优惠未知（只给估算） */
+  coupon_amount?: number;
 }
 
 export interface CookieInfo {
   name: string;
-  value: string;
   domain?: string;
   path?: string;
   /** 过期时间（epoch 秒）；null / 负数表示会话 Cookie */
   expires?: number | null;
   secure?: boolean;
   httpOnly?: boolean;
-  /** jar=登录态 cookies.json；current=当前站点浏览器请求携带 */
+  /** jar=登录态 cookies.json（接口只返回元信息，不返回值） */
   source: "jar" | "current";
 }
 
@@ -213,8 +279,10 @@ export interface CookieStatus {
   last_export: number | null;
   earliest_expiry: number | null;
   valid: boolean;
-  /** 验证结论：no_cookie_file / no_login_cookie / session_expired / session_invalid / ok */
+  /** 验证结论：no_cookie_file / no_login_ticket / session_expired / session_invalid / probe_unknown / ok */
   reason: string;
+  /** 三态结论：valid=有效；invalid=确定失效；unknown=动态探测受限，无法判断 */
+  state?: "valid" | "invalid" | "unknown";
   /** 面向用户的验证结果说明 */
   detail: string;
 }
@@ -280,6 +348,10 @@ export interface PickSummary {
   product_count: number;
   duration: number;
   cancelled: boolean;
+  /** 任务是否因登录态失效而中断（需要重新登录并获取 Cookie 后再启动，会从中断品牌继续） */
+  login_required?: boolean;
+  login_message?: string | null;
+  interrupted_brand?: string | null;
 }
 
 export interface PickTask {
@@ -301,6 +373,9 @@ export interface PickTask {
   summary: PickSummary | null;
   error: string | null;
   cache: PickOverview;
+  login_required?: boolean;
+  login_message?: string | null;
+  interrupted_brand?: string | null;
 }
 
 export interface PickBrandProducts {

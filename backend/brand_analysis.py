@@ -109,11 +109,20 @@ async def build_brand_analysis(scraper, brands: list[dict]) -> dict:
     """全量分析：采样各品牌商品指标 → 评分 → 排序，返回 {recommended, total_analyzed}"""
     cached = _load_cache()
     if cached and cached.get("recommended"):
-        logger.info("品牌分析命中磁盘缓存（%d 个推荐品牌）", len(cached["recommended"]))
-        return {
-            "recommended": cached["recommended"],
-            "total_analyzed": cached.get("total_analyzed", len(cached["recommended"])),
-        }
+        # 品牌标识已升级为稳定 ID（lcsc_<id> / b_<hash>）：按 brand_name 把缓存里的
+        # 旧 brand_id 对齐到当前品牌列表；无法对应的条目丢弃（避免点推荐品牌选不中）。
+        id_by_name = {b.get("brand_name"): b.get("brand_id") for b in brands if b.get("brand_id")}
+        remapped = []
+        for rec in cached["recommended"]:
+            nid = id_by_name.get(rec.get("brand_name"))
+            if nid:
+                remapped.append({**rec, "brand_id": nid})
+        if remapped:
+            logger.info("品牌分析命中磁盘缓存（%d 个推荐品牌）", len(remapped))
+            return {
+                "recommended": remapped,
+                "total_analyzed": cached.get("total_analyzed", len(remapped)),
+            }
 
     logger.info("开始品牌分析：共 %d 个品牌，逐品牌采样第 1 页商品指标", len(brands))
     analyzed = []

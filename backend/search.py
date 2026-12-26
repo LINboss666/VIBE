@@ -17,9 +17,20 @@ from backend import pick
 
 logger = logging.getLogger(__name__)
 
-# 内存索引缓存（挑货后台会持续更新缓存文件，索引短 TTL 保持相对新鲜）
-_IDX: dict = {"data": None, "ts": 0.0}
-_IDX_TTL = 10.0  # 秒
+# 内存索引缓存：以挑货缓存代际号（pick.cache_version）为权威失效信号，
+# 数据未变化时复用同一索引（不再每 10s 整体重建）；TTL 仅作兜底。
+_IDX: dict = {"data": None, "ts": 0.0, "version": None, "builds": 0}
+_IDX_TTL = 10.0  # 秒（兜底：外部改动文件但未经过 pick.save_cache 时）
+
+
+def index_build_count() -> int:
+    """本进程内搜索索引的构建次数（供测试/性能核对）。"""
+    return int(_IDX.get("builds") or 0)
+
+
+def invalidate_index() -> None:
+    """强制下次请求重建索引（清缓存时调用）。"""
+    _IDX.update(data=None, ts=0.0, version=None)
 
 # 默认/上限分页大小（与商品分页口径一致）
 DEFAULT_PAGE_SIZE = 20
@@ -175,16 +186,25 @@ def _build_index(data: dict) -> dict:
 
 
 def _get_index() -> dict | None:
-    """读取（并缓存）搜索索引；缓存为空时返回 None"""
+    """读取（并缓存）搜索索引；缓存为空时返回 None。
+
+    失效策略：挑货缓存代际号变化（写入/清理）即重建；代际号不变时，
+    即使 TTL 到期也直接复用旧索引（只续期），避免数据没变却反复全量拷贝。
+    """
     now = time.time()
-    if _IDX["data"] is not None and now - _IDX["ts"] < _IDX_TTL:
+    ver = pick.cache_version()
+    if _IDX["data"] is not None and _IDX["version"] == ver:
+        if now - _IDX["ts"] >= _IDX_TTL:
+            _IDX["ts"] = now
         return _IDX["data"]
     data = pick.load_cache()
     if not (data.get("brands") or {}):
-        _IDX.update(data=None, ts=now)
+        _IDX.update(data=None, ts=now, version=ver)
         return None
     idx = _build_index(data)
-    _IDX.update(data=idx, ts=now)
+    idx["version"] = ver
+    _IDX.update(data=idx, ts=now, version=ver)
+    _IDX["builds"] = int(_IDX.get("builds") or 0) + 1
     return idx
 
 

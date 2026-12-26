@@ -1,31 +1,33 @@
 import { useState } from "react";
-import { X, Copy, Check, ExternalLink, Sparkles } from "lucide-react";
+import { X, Copy, Check, ExternalLink, Sparkles, AlertTriangle } from "lucide-react";
 import type { ComboItem } from "@/types";
+import { breakdownLines, comboItemLine, formatMoney, type ComboInfo } from "@/lib/combo";
 
 interface Props {
   items: ComboItem[];
-  total: number;
-  saved: number;
-  threshold: number;
+  info: ComboInfo;
   onClose: () => void;
 }
 
-export default function ComboModal({ items, total, saved, threshold, onClose }: Props) {
+export default function ComboModal({ items, info, onClose }: Props) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
-    const lines = items.map(
-      (item) =>
-        `${item.product_id} ${item.product_name} x${item.quantity}  ¥${item.subtotal.toFixed(2)}`
-    );
-    lines.push(`---`);
-    lines.push(`总价: ¥${total.toFixed(2)} | 门槛: ¥${threshold} | 节省: ¥${(total - threshold).toFixed(2)}`);
-    navigator.clipboard.writeText(lines.join("\n"));
+    const lines = items.map(comboItemLine);
+    lines.push("---");
+    lines.push(...breakdownLines(info));
+    if (info.couponName) lines.push(`优惠券: ${info.couponName}${info.brandName ? `（${info.brandName}）` : ""}`);
+    navigator.clipboard.writeText(lines.join("\n")).catch(() => undefined);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const actualPay = total - saved;
+  const discountKnown = info.discountAmount !== null && info.payable !== null;
+  const couponLabel = info.couponName
+    ? `${info.couponName}${info.brandName ? ` · ${info.brandName}` : ""}`
+    : info.mode === "manual"
+      ? "手动门槛（未指定券）"
+      : "未使用优惠券";
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -36,6 +38,11 @@ export default function ComboModal({ items, total, saved, threshold, onClose }: 
           <div className="flex items-center gap-2">
             <Sparkles className="w-5 h-5 text-orange-400" />
             <h3 className="text-lg font-bold text-ink">凑单结果</h3>
+            {info.estimated && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/25 text-[10px] text-amber-400">
+                <AlertTriangle className="w-3 h-3" /> 含估算项
+              </span>
+            )}
           </div>
           <button
             onClick={onClose}
@@ -45,26 +52,40 @@ export default function ComboModal({ items, total, saved, threshold, onClose }: 
           </button>
         </div>
 
-        {/* Summary */}
-        <div className="px-5 py-4 grid grid-cols-3 gap-3">
-          <div className="bg-surface/[0.03] border border-line/[0.06] rounded-xl p-3 text-center">
-            <p className="text-xs text-ink/40 mb-1">组合总价</p>
-            <p className="text-lg font-bold text-orange-400 font-mono">
-              ¥{total.toFixed(2)}
-            </p>
+        {/* 金额口径：商品总价 / 门槛 / 超门槛 / 实际减免 / 券后应付 */}
+        <div className="px-5 py-4 space-y-3">
+          <p className="text-xs text-ink/40">优惠券：{couponLabel}</p>
+          <div className="grid grid-cols-3 gap-2">
+            <div className="bg-surface/[0.03] border border-line/[0.06] rounded-xl p-2.5 text-center">
+              <p className="text-[11px] text-ink/40 mb-1">商品总价</p>
+              <p className="text-base font-bold text-orange-400 font-mono">{formatMoney(info.totalPrice)}</p>
+            </div>
+            <div className="bg-surface/[0.03] border border-line/[0.06] rounded-xl p-2.5 text-center">
+              <p className="text-[11px] text-ink/40 mb-1">使用门槛</p>
+              <p className="text-base font-bold text-ink/70 font-mono">{formatMoney(info.threshold)}</p>
+            </div>
+            <div className="bg-surface/[0.03] border border-line/[0.06] rounded-xl p-2.5 text-center">
+              <p className="text-[11px] text-ink/40 mb-1">超门槛金额</p>
+              <p className="text-base font-bold text-ink/70 font-mono">{formatMoney(info.excessAmount)}</p>
+            </div>
+            <div className="bg-emerald-500/5 border border-emerald-500/10 rounded-xl p-2.5 text-center">
+              <p className="text-[11px] text-ink/40 mb-1">实际减免</p>
+              <p className="text-base font-bold text-emerald-400 font-mono">
+                {discountKnown ? formatMoney(info.discountAmount) : "待确认"}
+              </p>
+            </div>
+            <div className="bg-emerald-500/5 border border-emerald-500/10 rounded-xl p-2.5 text-center col-span-2">
+              <p className="text-[11px] text-ink/40 mb-1">券后应付</p>
+              <p className="text-base font-bold text-emerald-400 font-mono">
+                {discountKnown ? formatMoney(info.payable) : "待确认（优惠未知）"}
+              </p>
+            </div>
           </div>
-          <div className="bg-surface/[0.03] border border-line/[0.06] rounded-xl p-3 text-center">
-            <p className="text-xs text-ink/40 mb-1">门槛金额</p>
-            <p className="text-lg font-bold text-ink/70 font-mono">
-              ¥{threshold.toFixed(0)}
+          {info.estimated && (
+            <p className="text-[11px] text-amber-400/80">
+              含估算项：存在库存未知的商品或使用了近似解，实际金额请以下单结算页为准。
             </p>
-          </div>
-          <div className="bg-emerald-500/5 border border-emerald-500/10 rounded-xl p-3 text-center">
-            <p className="text-xs text-ink/40 mb-1">实际支付</p>
-            <p className="text-lg font-bold text-emerald-400 font-mono">
-              ¥{actualPay.toFixed(2)}
-            </p>
-          </div>
+          )}
         </div>
 
         {/* Items */}
@@ -94,19 +115,13 @@ export default function ComboModal({ items, total, saved, threshold, onClose }: 
                       </a>
                     </td>
                     <td className="py-2.5 px-3">
-                      <span className="text-sm text-ink/80 line-clamp-1">
-                        {item.product_name}
-                      </span>
+                      <span className="text-sm text-ink/80 line-clamp-1">{item.product_name}</span>
                     </td>
                     <td className="py-2.5 px-3 text-center">
-                      <span className="text-sm text-ink/60 font-mono">
-                        x{item.quantity}
-                      </span>
+                      <span className="text-sm text-ink/60 font-mono">x{item.quantity}</span>
                     </td>
                     <td className="py-2.5 px-3 text-right">
-                      <span className="text-sm text-orange-400 font-mono">
-                        ¥{item.subtotal.toFixed(2)}
-                      </span>
+                      <span className="text-sm text-orange-400 font-mono">¥{item.subtotal.toFixed(2)}</span>
                     </td>
                   </tr>
                 ))}

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { BrandCoupon, BrandDetail, BrandTypeItem, Product, ComboItem } from "@/types";
+import type { ComboInfo } from "@/lib/combo";
 
 interface AppState {
   brands: BrandCoupon[];
@@ -7,8 +8,8 @@ interface AppState {
   products: Product[];
   selectedProducts: Product[];
   comboResult: ComboItem[] | null;
-  comboTotal: number;
-  comboSaved: number;
+  /** 最近一次凑单的金额口径（总价/超门槛/减免/券后） */
+  comboInfo: ComboInfo | null;
   loading: boolean;
   productsLoading: boolean;
   searchQuery: string;
@@ -30,7 +31,7 @@ interface AppState {
   setSearchQuery: (query: string) => void;
   toggleProduct: (product: Product) => void;
   setSelectedProducts: (products: Product[]) => void;
-  setComboResult: (items: ComboItem[], total: number, saved: number) => void;
+  setComboResult: (items: ComboItem[], info: ComboInfo) => void;
   clearCombo: () => void;
   clearSelection: () => void;
   setDetailProduct: (product: Product | null) => void;
@@ -44,8 +45,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   products: [],
   selectedProducts: [],
   comboResult: null,
-  comboTotal: 0,
-  comboSaved: 0,
+  comboInfo: null,
   loading: false,
   productsLoading: false,
   searchQuery: "",
@@ -92,15 +92,9 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setSelectedProducts: (products) => set({ selectedProducts: products }),
 
-  setComboResult: (items, total, saved) =>
-    set({ comboResult: items, comboTotal: total, comboSaved: saved }),
+  setComboResult: (items, info) => set({ comboResult: items, comboInfo: info }),
 
-  clearCombo: () =>
-    set({
-      comboResult: null,
-      comboTotal: 0,
-      comboSaved: 0,
-    }),
+  clearCombo: () => set({ comboResult: null, comboInfo: null }),
 
   clearSelection: () => set({ selectedProducts: [] }),
 

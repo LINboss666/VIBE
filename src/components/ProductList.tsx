@@ -55,28 +55,28 @@ export default function ProductList() {
     return () => clearTimeout(t);
   }, [searchQuery]);
 
-  // 最新搜索词 / 类型过滤（供 loadPage 读取，避免 stale closure）
-  const searchRef = useRef(searchQuery);
-  const typeRef = useRef(typeFilter);
-  useEffect(() => {
-    searchRef.current = searchQuery;
-  }, [searchQuery]);
-  useEffect(() => {
-    typeRef.current = typeFilter;
-  }, [typeFilter]);
-
   // 请求序号：递增后旧请求的响应被丢弃，防止快速切页/切品牌时竞态
   const reqSeq = useRef(0);
 
+  /**
+   * 加载某品牌的某一页（06）。
+   * 所有条件由调用方显式传入（brandId / page / q / type），不再从 ref 里读"上一次"的值——
+   * 之前用 ref 会在 setState 之后立刻读到旧值，导致首次点类型筛选不生效、切品牌带旧条件。
+   */
   const loadPage = useCallback(
-    async (targetPage: number, initial = false) => {
-      if (!selectedBrandId) return;
+    async (
+      brandId: string | null,
+      targetPage: number,
+      opts: { q?: string; type?: string | null } = {},
+      initial = false
+    ) => {
+      if (!brandId) return;
       const seq = ++reqSeq.current;
       const params = {
         page: targetPage,
         page_size: PAGE_SIZE,
-        q: searchRef.current.trim(),
-        type: typeRef.current,
+        q: (opts.q ?? "").trim(),
+        type: opts.type ?? null,
       };
       if (initial) setProductsLoading(true);
       else setPageLoading(true);
@@ -84,7 +84,7 @@ export default function ProductList() {
         // 1) 优先挑货缓存：命中且在配置的有效期内（默认 24h）→ 即时加载（无需等待实时爬取）
         let handled = false;
         try {
-          const cached = await fetchPickBrandProducts(selectedBrandId, params);
+          const cached = await fetchPickBrandProducts(brandId, params);
           const ttl = (cached.cache_days ?? PICK_CACHE_TTL / 86400) * 86400;
           const fresh = Date.now() / 1000 - cached.cached_at < ttl;
           if (fresh && cached.total > 0) {
@@ -101,7 +101,7 @@ export default function ProductList() {
         }
         if (handled) return;
         // 2) 回退：实时爬取商品（分页按需）
-        const data = await fetchProducts(selectedBrandId, params);
+        const data = await fetchProducts(brandId, params);
         if (seq !== reqSeq.current) return;
         setProducts(data.products);
         setTotal(data.total);
@@ -119,10 +119,10 @@ export default function ProductList() {
         }
       }
     },
-    [selectedBrandId, setProducts, setProductsLoading, setProductsError]
+    [setProducts, setProductsLoading, setProductsError]
   );
 
-  // 品牌切换 / 手动重试：重置筛选与分页，加载第 1 页
+  // 品牌切换 / 手动重试：重置筛选与分页，并以"空条件"加载第 1 页（不沿用上一个品牌的条件）
   useEffect(() => {
     reqSeq.current += 1; // 取消进行中的旧请求
     setPage(1);
@@ -133,29 +133,31 @@ export default function ProductList() {
     setTotal(0);
     setTotalPages(1);
     setTypeCounts([]);
-    loadPage(1, true);
+    loadPage(selectedBrandId, 1, { q: "", type: null }, true);
     return () => {
       reqSeq.current += 1;
     };
   }, [selectedBrandId, reloadKey, loadPage]);
 
-  // 搜索词（防抖后）变化：回到第 1 页重新加载
+  // 搜索词（防抖后）变化：以当前类型筛选 + 新关键词回到第 1 页
   useEffect(() => {
+    if (!selectedBrandId) return;
     setPage(1);
-    loadPage(1);
+    loadPage(selectedBrandId, 1, { q: debouncedQuery, type: typeFilter });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [debouncedQuery]);
 
+  // 类型筛选：点击立即以本次选择的类型请求（不依赖异步更新的 ref）
   const handleTypeChange = (t: string | null) => {
     setTypeFilter(t);
     setPage(1);
-    loadPage(1);
+    loadPage(selectedBrandId, 1, { q: searchQuery, type: t });
   };
 
   const handlePageChange = (p: number) => {
     if (p < 1 || p > totalPages || p === page) return;
     setPage(p);
-    loadPage(p);
+    loadPage(selectedBrandId, p, { q: debouncedQuery, type: typeFilter });
   };
 
   const searching = searchQuery.trim().length > 0;

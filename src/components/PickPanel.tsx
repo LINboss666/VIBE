@@ -154,6 +154,11 @@ export default function PickPanel() {
   };
 
   const handleClearCache = async () => {
+    if (task?.status === "running") {
+      // 运行中禁止清理（后端也会返回 409）；先停止并等待任务退出，避免缓存被任务重新写回
+      setSaveMsg({ ok: false, text: "挑货任务正在运行：请先点击「停止挑货」并等待任务退出后再清理缓存" });
+      return;
+    }
     if (
       !window.confirm(
         "确定清除全部挑货缓存？\n\n清除后已缓存品牌需重新挑货才能即时加载，且商品起订量（MOQ）将在下次挑货时重新从详情页获取。"
@@ -296,8 +301,8 @@ export default function PickPanel() {
             </button>
             <button
               onClick={handleClearCache}
-              disabled={clearingCache || !(cache?.brand_count ?? 0)}
-              title="清除全部挑货缓存"
+              disabled={clearingCache || running || !(cache?.brand_count ?? 0)}
+              title={running ? "挑货运行中不可清理：请先停止并等待任务退出" : "清除全部挑货缓存"}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-red-500/10 border border-red-500/25 text-red-400/90 hover:bg-red-500/20 text-[11px] transition-all disabled:opacity-40 disabled:pointer-events-none ml-auto"
             >
               {clearingCache ? (
@@ -377,6 +382,19 @@ export default function PickPanel() {
                 跳过（命中缓存）{summary.cached} · 失败 {summary.failed} · 排除大额券专区{" "}
                 {summary.excluded} · 耗时 {summary.duration}s
               </div>
+            </div>
+          )}
+
+          {/* 登录失效中断提示（02）：任务在第 N 个品牌中断，重新登录获取 Cookie 后再启动会从中断品牌继续 */}
+          {!running && summary?.login_required && (
+            <div className="flex items-start gap-2 px-2.5 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <p className="text-[11px] text-amber-400/90">
+                因登录态失效已中断
+                {summary.interrupted_brand ? `（停在「${summary.interrupted_brand}」）` : ""}：
+                {summary.login_message || "请重新登录立创商城并获取 Cookie"}。
+                重新获取 Cookie 后再次点击「开始挑货」会从中断的品牌继续，已完成的品牌不会重爬。
+              </p>
             </div>
           )}
 

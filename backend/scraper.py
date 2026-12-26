@@ -1,9 +1,11 @@
 """立创商城爬虫 - 使用 Playwright 爬取样品券专区和商品信息"""
 import asyncio
+import hashlib
 import json
 import logging
 import re
 import time
+import unicodedata
 from urllib.parse import quote
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
 from backend.cookies import load_cookies, has_login_cookies
@@ -34,7 +36,10 @@ def _maybe_open_login_page(url: str) -> None:
         import webbrowser
 
         webbrowser.open(url)
-        logger.info("搜索被重定向到登录页，已在浏览器打开登录页: %s", url)
+        from urllib.parse import urlsplit as _urlsplit
+
+        _p = _urlsplit(url)
+        logger.info("搜索被重定向到登录页，已在浏览器打开登录页: %s", f"{_p.scheme}://{_p.netloc}{_p.path}")
     except Exception as e:  # noqa: BLE001
         logger.warning("打开登录页失败: %s", e)
 
@@ -82,6 +87,73 @@ PARTITION_NAMES = {
     "14": "面板定制专区",
     "plus": "PLUS专区",
 }
+
+
+# 品牌标识方案版本：2 = 稳定标识（lcsc_<官方ID> 或 b_<名称哈希>），不再使用排序序号
+BRAND_ID_SCHEME = 2
+
+
+def normalize_brand_name(name: str) -> str:
+    """品牌名规范化（用于生成确定性标识与比较）：NFKC、去空白、大小写折叠。"""
+    s = unicodedata.normalize("NFKC", str(name or ""))
+    s = re.sub(r"\s+", "", s)
+    return s.casefold()
+
+
+def parse_brand_ids(raw) -> list[str]:
+    """解析券数据里的 brandIds（可能是 '123,456' / [123, 456] / 纯数字串），返回去重 ID 列表。"""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        parts = [str(x).strip() for x in raw]
+    else:
+        parts = re.findall(r"[0-9A-Za-z_\-]+", str(raw))
+    out: list[str] = []
+    for x in parts:
+        if x and x not in out:
+            out.append(x)
+    return out
+
+
+def name_hash_brand_id(brand_name: str) -> str:
+    """规范化品牌名 → 确定性标识（同一品牌名永远得到同一 ID）。"""
+    norm = normalize_brand_name(brand_name)
+    digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+    return f"b_{digest}"
+
+
+def stable_brand_id(brand_name: str, lcsc_ids: list[str] | None = None,
+                    taken: set[str] | None = None) -> str:
+    """生成稳定品牌标识。
+
+    - 商城官方 brandIds 唯一（恰好 1 个）→ lcsc_<官方ID>；
+    - 缺失或多品牌券无法一一对应 → 规范化品牌名的 SHA1 确定性标识 b_<12位hex>；
+    - taken 不为 None 时做冲突检测：若标识已被其它品牌占用，追加品牌名哈希后缀。
+    """
+    ids = [str(x).strip() for x in (lcsc_ids or []) if str(x).strip()]
+    if len(ids) == 1:
+        bid = f"lcsc_{ids[0]}"
+    else:
+        bid = name_hash_brand_id(brand_name)
+    if taken is not None:
+        if bid in taken:
+            suffix = hashlib.sha1(normalize_brand_name(brand_name).encode("utf-8")).hexdigest()[:6]
+            base = f"{bid}_{suffix}"
+            bid = base
+            n = 2
+            while bid in taken:
+                bid = f"{base}_{n}"
+                n += 1
+        taken.add(bid)
+    return bid
+
+
+def _as_float(v) -> float:
+    try:
+        f = float(v)
+        return f if f == f and f not in (float("inf"), float("-inf")) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def is_moq_suspect(p: dict) -> bool:
@@ -376,7 +448,12 @@ class LCSCScraper:
         ]
 
     def _parse_brands_from_coupons(self, coupons_data: dict) -> list[dict]:
-        """从全量券数据中聚合样品券专区（分区2）品牌列表"""
+        """从全量券数据中聚合样品券专区（分区2）品牌列表
+
+        - 每个品牌保留其全部样品券（coupon_id / 门槛 / 减免 / 适用范围），供凑单按真实券计算；
+        - brand_id 为稳定标识（见 stable_brand_id），不再使用排序下标（旧 brand_{i} 会因
+          品牌增删或券额变化整体平移，导致缓存串品牌）。
+        """
         coupons = self._flatten_coupons(coupons_data)
         if not coupons:
             logger.warning("未解析到任何优惠券数据")
@@ -388,17 +465,38 @@ class LCSCScraper:
             logger.warning("样品券专区（分区 %s）未找到券数据，全量 %d 条", SAMPLE_COUPON_PARTITION, len(coupons))
             return []
 
-        # 按品牌聚合：取金额最大的一张券作为代表（跳过无品牌名的通用券）
+        # 按品牌聚合：保留全部券 + 取金额最大的一张作为代表（跳过无品牌名的通用券）
         brand_map: dict[str, dict] = {}
         for c in sample:
             bname = c.get("brand_name") or ""
             if not bname:
                 logger.debug("跳过无品牌名通用券: %s", c.get("coupon_name", ""))
                 continue
-            entry = brand_map.setdefault(bname, {"coupon_count": 0, "coupon_names": set()})
+            entry = brand_map.setdefault(
+                bname,
+                {"coupon_count": 0, "coupon_names": set(), "coupons": [], "_ids": set()},
+            )
             entry["coupon_count"] += 1
-            amount = c.get("coupon_amount") or 0
-            threshold = c.get("min_order_money") or 0
+            amount = _as_float(c.get("coupon_amount"))
+            threshold = _as_float(c.get("min_order_money"))
+            catalog_names = str(c.get("catalog_names") or "").strip()
+            cid = str(c.get("coupon_id") or "").strip() or f"anon_{len(entry['coupons'])}"
+            if not any(x["coupon_id"] == cid for x in entry["coupons"]):
+                entry["coupons"].append({
+                    "coupon_id": cid,
+                    "coupon_name": c.get("coupon_name") or "",
+                    "amount": amount,
+                    "threshold": threshold,
+                    "brand_name": bname,
+                    "brand_names_raw": c.get("brand_names_raw") or "",
+                    "brand_ids": c.get("brand_ids") or "",
+                    "catalog_names": catalog_names,
+                    "catalog_ids": c.get("catalog_ids") or "",
+                    "target_url": c.get("target_url") or "",
+                    # 适用范围：无品类限制=仅品牌范围；带 catalog 限制=品牌+品类（品类名无法与商品类型精确对应时标待确认）
+                    "scope": "brand" if not catalog_names else "brand+catalog",
+                })
+            entry["_ids"].update(parse_brand_ids(c.get("brand_ids")))
             if amount > entry.get("coupon_amount", 0):
                 entry["coupon_amount"] = amount
                 entry["coupon_threshold"] = threshold
@@ -406,15 +504,22 @@ class LCSCScraper:
                 entry["coupon_names"].add(c["coupon_name"])
 
         brands = []
-        for i, (bname, e) in enumerate(
-            sorted(brand_map.items(), key=lambda x: (x[1].get("coupon_threshold") or 0, -(x[1].get("coupon_amount") or 0)))
+        taken: set[str] = set()
+        for bname, e in sorted(
+            brand_map.items(), key=lambda x: (x[1].get("coupon_threshold") or 0, -(x[1].get("coupon_amount") or 0), x[0])
         ):
+            lcsc_ids = sorted(e["_ids"])
+            bid = stable_brand_id(bname, lcsc_ids, taken)
+            coupons_sorted = sorted(
+                e["coupons"], key=lambda x: (x["threshold"], -x["amount"], x["coupon_id"])
+            )
             # 品牌简介：由合法爬取的券信息聚合生成（品牌页 robots 禁止，不额外爬取）
             intro = (f"{bname} 为立创商城样品券合作品牌。当前提供满{e.get('coupon_threshold') or 0}"
                      f"减{e.get('coupon_amount') or 0}样品券，共 {e.get('coupon_count', 1)} 张可用券，"
                      f"可用于该品牌下现货商品，助你低门槛体验样品采购。")
             brands.append({
-                "brand_id": f"brand_{i}",
+                "brand_id": bid,
+                "brand_id_source": "lcsc" if len(lcsc_ids) == 1 else "name_hash",
                 "brand_name": bname,
                 # 品牌 LOGO：品牌页(/brand_page/)被 robots 禁止，采用前端生成式品牌标识，
                 # 此字段预留，未来若获取到合规图片源可填充
@@ -423,9 +528,10 @@ class LCSCScraper:
                 "coupon_amount": e.get("coupon_amount") or 0,
                 "coupon_threshold": e.get("coupon_threshold") or 0,
                 "coupon_count": e.get("coupon_count", 1),
+                "coupons": coupons_sorted,
                 "product_count": 0,
             })
-            logger.debug("聚合品牌: %s 满%s减%s 券数%d", bname, e.get("coupon_threshold"), e.get("coupon_amount"), e.get("coupon_count"))
+            logger.debug("聚合品牌: %s(%s) 满%s减%s 券数%d", bname, bid, e.get("coupon_threshold"), e.get("coupon_amount"), e.get("coupon_count"))
         return brands
 
     def _parse_coupons_from_text(self, text: str) -> list[dict]:

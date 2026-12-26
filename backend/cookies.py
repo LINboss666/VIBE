@@ -23,6 +23,19 @@ logger = logging.getLogger(__name__)
 CDP_PORT = 9222
 
 
+def redact_url(url: str) -> str:
+    """去掉 URL 的 query / fragment（可能含 ticket 等凭据），只保留 协议+主机+路径。"""
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+
+        parts = urlsplit(str(url or ""))
+        if not parts.scheme or not parts.netloc:
+            return ""
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    except ValueError:
+        return ""
+
+
 def _short_error(e: Exception) -> str:
     """将浏览器导出的技术性错误压缩为可读单行（用户界面展示用）
 
@@ -109,7 +122,8 @@ async def _export_via_cdp(port: int = CDP_PORT):
             raise RuntimeError("未找到 Chrome 的浏览器上下文，请确认已打开立创商城页面")
         context = browser.contexts[0]
         state = await context.storage_state()
-        await browser.close()
+        # 注意：connect_over_cdp 连的是用户自己的 Chrome，调用 browser.close() 会把它整个关掉。
+        # 这里只断开 Playwright（finally 中的 pw.stop()），不关闭用户浏览器。
         return state
     finally:
         await pw.stop()
@@ -363,19 +377,54 @@ def _static_validate(storage: dict | None) -> dict:
     }
 
 
-async def validate_login_state() -> dict:
-    """验证 cookies.json 登录态：静态检查（Cookie 有效期）+ 动态探测（打开登录页）
+async def _judge_login_page(page) -> tuple[str, str]:
+    """依据已打开的登录页判定会话状态。返回 (state, detail)，state ∈ valid|invalid|unknown。
 
-    动态探测：带上现有 Cookie 打开 passport.szlcsc.com，
-    若页面仍显示登录表单（微信/账户/手机登录）说明会话已失效；
-    若自动跳转（ticket=）或未出现登录表单则视为有效。
-    静态判定不通过时直接返回，不再做网络探测（节省资源）。
+    判定规则（不再只看"密码""登录"两个词）：
+    - URL 带 ticket= → SSO 已自动跳转 → valid
+    - 被重定向回登录页地址（passport + login）→ invalid
+    - 页面存在可见的密码输入框 / 登录表单容器，或同时出现 ≥2 个登录方式文案 → invalid
+    - 页面正文为空（多见于反爬挑战页/空白页）→ unknown
+    - 其余（无登录表单）→ valid
     """
-    storage = load_cookies()
-    base = _static_validate(storage)
-    if not base["valid"] or base["reason"] != "ok":
-        return base
-    # 动态探测：带上 Cookie 打开立创登录页
+    url = (page.url or "").lower()
+    if "ticket=" in url:
+        return "valid", "SSO 会话有效，已自动跳转"
+    if "passport" in url and "/login" in url:
+        return "invalid", "被重定向到登录页（passport/login），会话已失效"
+    try:
+        has_login_form = bool(await page.evaluate(
+            """() => {
+                const visible = (el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                for (const el of document.querySelectorAll('input[type=password]')) {
+                    if (visible(el)) return true;
+                }
+                const sel = '#loginForm, form[action*="login"], form[id*="login"], [class*="login-form"], [id*="loginForm"]';
+                for (const el of document.querySelectorAll(sel)) {
+                    if (visible(el)) return true;
+                }
+                return false;
+            }"""
+        ))
+    except Exception:  # noqa: BLE001
+        has_login_form = False
+    try:
+        text = await page.evaluate("() => (document.body ? document.body.innerText : '') || ''") or ""
+    except Exception:  # noqa: BLE001
+        text = ""
+    markers = [k for k in ("微信登录", "账户登录", "手机登录", "扫码登录", "密码登录", "登录/注册") if k in text]
+    if has_login_form or len(markers) >= 2:
+        return "invalid", "登录页显示登录表单，会话已失效，需重新登录"
+    if not text.strip():
+        return "unknown", "登录页无正文内容（可能被反爬挑战拦截）"
+    return "valid", "页面未要求重新登录"
+
+
+async def _dynamic_probe_login(storage: dict) -> tuple[str, str]:
+    """打开立创登录页做动态探测。返回 (state, detail)，state ∈ valid|invalid|unknown。"""
     from playwright.async_api import async_playwright
 
     pw = None
@@ -391,35 +440,51 @@ async def validate_login_state() -> dict:
             page = await context.new_page()
             await page.goto(LCSC_PASSPORT_URL, wait_until="domcontentloaded", timeout=20000)
             await page.wait_for_timeout(3500)
-            url = page.url
-            if "ticket=" in url:
-                return {"valid": True, "reason": "ok", "detail": "SSO 会话有效，已自动跳转", **base}
-            html = await page.content()
-            # 登录页特征：微信登录 / 账户登录 / 手机登录 / 密码输入框
-            login_form = any(
-                k in html for k in ("微信登录", "账户登录", "手机登录")
-            ) or ("密码" in html and "登录" in html)
-            if login_form:
-                return {
-                    "valid": False,
-                    "reason": "session_invalid",
-                    "detail": "登录页显示登录表单，会话已失效，需重新登录",
-                    **base,
-                }
-            return {"valid": True, "reason": "ok", "detail": "页面未要求重新登录", **base}
+            return await _judge_login_page(page)
         finally:
             if browser:
-                await browser.close()
-    except Exception as e:  # noqa: BLE001  探测受限（网络/验证码拦截），退回静态判定
-        return {
-            "valid": True,
-            "reason": "ok",
-            "detail": f"动态探测受限（{str(e)[:60]}），按 Cookie 有效期判定为有效",
-            **base,
-        }
+                await browser.close()  # 只关本函数自己 launch 的无头浏览器
+    except Exception as e:  # noqa: BLE001  网络异常/超时/验证码拦截 → 无法判断
+        return "unknown", f"动态探测受限（{str(e)[:60]}）"
     finally:
         if pw is not None:
             await pw.stop()
+
+
+async def validate_login_state(dynamic_probe=None) -> dict:
+    """验证 cookies.json 登录态：静态检查（tgc 票据有效期）+ 动态探测（打开登录页）。
+
+    返回字段：
+        valid: bool         静态/动态综合结论（valid=False 仅当确定失效）
+        reason: str         ok | session_invalid | probe_unknown | no_cookie_file | no_login_ticket | session_expired
+        state: str          valid | invalid | unknown（明确区分有效 / 失效 / 无法判断）
+        detail: str          中文说明
+        lcsc_count / login_count / earliest_expiry  ← 同 _static_validate
+
+    静态不通过直接返回（不再做网络探测）。静态通过后做动态探测：
+      - 判定有效 → valid=True, reason=ok, state=valid
+      - 判定失效 → valid=False, reason=session_invalid, state=invalid
+      - 探测受限（网络异常/超时/反爬挑战）→ state=unknown, reason=probe_unknown，
+        此时保留静态结论 valid=True 但在 detail 中明确说明"无法确认"。
+    dynamic_probe 可注入（测试用）：async (storage) -> (state, detail)。
+    """
+    storage = load_cookies()
+    base = _static_validate(storage)
+    if not base["valid"] or base["reason"] != "ok":
+        return {**base, "state": "invalid"}
+    probe = dynamic_probe or _dynamic_probe_login
+    try:
+        state, detail = await probe(storage)
+    except Exception as e:  # noqa: BLE001
+        state, detail = "unknown", f"动态探测异常（{str(e)[:60]}）"
+    if state == "invalid":
+        return {**base, "valid": False, "reason": "session_invalid", "state": "invalid",
+                "detail": detail or "登录页显示登录表单，会话已失效，需重新登录"}
+    if state == "valid":
+        return {**base, "valid": True, "reason": "ok", "state": "valid",
+                "detail": detail or "页面未要求重新登录"}
+    return {**base, "valid": True, "reason": "probe_unknown", "state": "unknown",
+            "detail": f"{detail or '动态探测受限'}；按 Cookie 有效期暂判有效，登录态待确认"}
 
 
 async def capture_login_after_login(progress: Callable[[str], None]) -> tuple[Path, int]:
@@ -450,10 +515,16 @@ async def capture_login_after_login(progress: Callable[[str], None]) -> tuple[Pa
         progress("正在打开立创商城登录页...")
         await page.goto(LCSC_PASSPORT_URL, wait_until="domcontentloaded", timeout=30000)
         progress("请在弹出窗口中完成立创商城账号登录，系统将自动检测登录结果")
+        # 基线：注入的旧 storage_state 可能自带旧 tgc，必须先记下旧票据值，
+        # 只有出现"新的、未过期的" tgc 才算登录成功，否则第一轮就会误判完成。
+        _base_ticket = find_login_ticket(await context.cookies())
+        baseline_value = (_base_ticket or {}).get("value")
         for _ in range(150):  # 最长等待 5 分钟
             await asyncio.sleep(2)
             cookies = await context.cookies()
-            if has_login_cookies(cookies):
+            ticket = find_login_ticket(cookies)
+            if (ticket and ticket.get("value") and ticket.get("value") != baseline_value
+                    and not ticket_expired(ticket)):
                 state = await context.storage_state()
                 path = save_storage_state(state)
                 progress(f"登录成功，已保存 {len(cookies)} 个 Cookie → {path}")
@@ -520,15 +591,16 @@ async def probe_detail_auth(cookie_file: str | Path | None = None) -> dict:
         # 等待反爬重定向完成（站点 302 → checkbot 登录验证页）
         await page.wait_for_timeout(2000)
         final_url = page.url
+        safe_url = redact_url(final_url)  # 不把可能带 ticket 的完整 URL 返回给前端/日志
         if "checkbot" in final_url or "passport.jlc.com/login" in final_url:
             return {
                 "auth_blocked": True,
-                "url": final_url,
+                "url": safe_url,
                 "detail": "详情页被反爬重定向到登录验证页（请登录后继续访问），登录态未被站点接受",
             }
         return {
             "auth_blocked": False,
-            "url": final_url,
+            "url": safe_url,
             "detail": "详情页正常访问，登录态已被站点接受",
         }
     except Exception as e:  # noqa: BLE001  探测受限（网络/超时），返回无法判断
